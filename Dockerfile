@@ -5,7 +5,10 @@ ARG inVM="true" \
     authors="A. Hemmerle <github.com/lapicidae>" \
     miniVers="false" \
     baseDigest \
+    channellogosRevision \
+    ciplusRevision \
     dateTime \
+    vdr4archRevision \
     vdrRevision \
     vdrVersion
 
@@ -41,7 +44,10 @@ LABEL org.opencontainers.image.authors=${authors} \
       org.opencontainers.image.source="https://github.com/lapicidae/vdr-server/" \
       org.opencontainers.image.title="VDR Server" \
       org.opencontainers.image.url="https://github.com/lapicidae/vdr-server/blob/master/README.md" \
-      org.opencontainers.image.version=${vdrVersion}
+      org.opencontainers.image.version=${vdrVersion} \
+      io.github.lapicidae.channellogos.revision=${channellogosRevision} \
+      io.github.lapicidae.plugin.ciplus.revision=${ciplusRevision} \
+      io.github.lapicidae.vdr4arch.revision=${vdr4archRevision}
 
 EXPOSE 3000 8008 34890
 
