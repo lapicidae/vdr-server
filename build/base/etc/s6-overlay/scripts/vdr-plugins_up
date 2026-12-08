@@ -20,6 +20,9 @@ else
 	installer="sudo -u ${bUser} ${pac_man} --nouseask --removemake --cleanafter"
 fi
 
+# remove broken symlinks in conf.d so vdrctl does not treat them as enabled
+[ -d /etc/vdr/conf.d ] && find /etc/vdr/conf.d -xtype l -delete
+
 mapfile -t enabled_arr < <(vdrctl list --enabled)
 read -ra plug_arr <<<"${PLUGINS,,}"
 

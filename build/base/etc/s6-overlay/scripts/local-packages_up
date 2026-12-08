@@ -132,6 +132,9 @@ for DIR in  "${package[@]}"; do
 		fi
 	done
 
+	# remove broken symlinks in conf.d so vdrctl does not treat them as enabled
+	[ -d /etc/vdr/conf.d ] && find /etc/vdr/conf.d -xtype l -delete
+
 	# cleanup and removal of forced dependencies
 	printf 'cleanup...\n'
 	rm -rf "${pacdir:?}/"{*,.*} 2>/dev/null

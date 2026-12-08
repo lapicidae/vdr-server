@@ -108,6 +108,7 @@ _cleanup_pacman_tmp() {
     if [ ${#orphans[@]} -gt 0 ]; then
         pacman --noconfirm -Rns "${orphans[@]}" || true
     fi
+    rm -rf /var/cache/pacman/pkg/*
     yes | pacman -Scc
     find /tmp -mindepth 1 -maxdepth 1 ! -name 'install.sh' ! -name 'patches' ! -name 'pkgs' -exec rm -rf {} +
 }
@@ -281,6 +282,8 @@ phase_runtime_base() {
         busybox \
         git \
         msmtp-mta \
+        procps-ng \
+        psmisc \
         shadow \
         sudo
     _setup_builduser
@@ -357,6 +360,8 @@ phase_runtime_vdr() {
     pacman -D --asexplicit \
         base-devel \
         git \
+        procps-ng \
+        psmisc \
         shadow \
         sudo \
         vdr
