@@ -41,6 +41,18 @@ _pacinst() {		# packages to install
 	paru --nouseask --noconfirm --noprogressbar --overwrite '/usr/bin/*' -U "$@"
 }
 
+_vdr_conf_name() {	# extract plugin name matching vdrctl's parsing
+	local base="${1##*/}"
+	base="${base%.conf}"
+	if [[ "$base" =~ ^[0-9]+-(.+)$ ]]; then
+		printf '%s' "${BASH_REMATCH[1]}"
+	else
+		printf '%s' "$base"
+	fi
+}
+
+declare -A default_prio=( [ddci2]=10 [dvbapi]=20 [ciplus]=30 )
+
 
 # array of subdirs sorted alphabetically
 mapfile -t package < <(find "$pkgb_dir/" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort -f)
@@ -95,9 +107,30 @@ for DIR in  "${package[@]}"; do
 	printf 'build package...\n'
 	_pacbuild "$pacdir" || continue
 
+	# snapshot existing conf.avail entries so user-defined numbering/schemes are preserved
+	unset existing_conf existing_plug
+	declare -A existing_conf=() existing_plug=()
+	for conf in /etc/vdr/conf.avail/*.conf; do
+		[ -e "$conf" ] || [ -L "$conf" ] || continue
+		existing_conf["$conf"]=1
+		existing_plug["$(_vdr_conf_name "$conf")"]=1
+	done
+
 	# install
 	printf 'install package...\n'
 	_pacinst "${pacdir}"/*"${pacext}" || continue
+
+	# reconcile newly installed *.conf without overriding user-defined numbering
+	for conf in /etc/vdr/conf.avail/*.conf; do
+		[ -e "$conf" ] || [ -L "$conf" ] || continue
+		[ -n "${existing_conf[$conf]+x}" ] && continue
+		plug="$(_vdr_conf_name "$conf")"
+		if [ -n "${existing_plug[$plug]+x}" ]; then
+			rm -f "$conf"
+		elif [ "${conf##*/}" = "50-${plug}.conf" ] && [ -n "${default_prio[$plug]+x}" ]; then
+			mv "$conf" "/etc/vdr/conf.avail/${default_prio[$plug]}-${plug}.conf"
+		fi
+	done
 
 	# cleanup and removal of forced dependencies
 	printf 'cleanup...\n'
