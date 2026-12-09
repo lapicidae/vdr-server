@@ -1,82 +1,109 @@
-#!/bin/sh
-# /usr/local/bin/w_scan_cpp
-
-# Wrapper script for the w_scan_cpp program.
-# Checks if the program is installed and performs the installation
-# automatically if it's missing.
+#!/bin/bash
+# shellcheck shell=bash
+#
+# Wrapper script for w_scan_cpp that installs the package on demand if missing.
 
 
-program_name="w_scan_cpp"
-package_name="w_scan_cpp"
-aur_helper="paru"
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
+
+readonly PROGRAM_NAME="w_scan_cpp"
+readonly PACKAGE_NAME="w_scan_cpp"
+readonly AUR_HELPER="paru"
+readonly BUILD_USER="builduser"
 
 
-# find_binary_from_package: Finds the main executable file installed by the package.
+# -----------------------------------------------------------------------------
+# Functions
+# -----------------------------------------------------------------------------
+
+#######################################
+# Finds the main executable installed by PACKAGE_NAME.
+# Globals:
+#   PACKAGE_NAME
+#   PROGRAM_NAME
+# Outputs:
+#   Absolute executable path to stdout if found.
+# Returns:
+#   0 if found, 1 otherwise.
+#######################################
 find_binary_from_package() {
-	installed_files=$(pacman -Ql "$package_name")
+	local path
 
-	printf '%s' "$installed_files" | while read -r _ path; do
-		if [ -x "$path" ] && [ ! -d "$path" ] && [ "$(basename "$path")" = "$program_name" ]; then
-			printf '%s' "$path"
+	while IFS= read -r path; do
+		if [[ -x "${path}" && ! -d "${path}" \
+			&& "${path##*/}" == "${PROGRAM_NAME}" ]]; then
+			printf '%s' "${path}"
 			return 0
 		fi
-	done
+	done < <(pacman -Qlq "${PACKAGE_NAME}")
+
 	return 1
 }
 
+#######################################
+# Resolves and executes PROGRAM_NAME replacing the current shell process.
+# Globals:
+#   PROGRAM_NAME
+# Arguments:
+#   ...: Arguments forwarded to PROGRAM_NAME.
+# Returns:
+#   Exits 1 if the binary cannot be resolved.
+#######################################
+run_program() {
+	local program_path
 
-# printf 'Checking if "%s" is installed...\n' "$program_name"
-
-if pacman -Q "$package_name" >/dev/null 2>&1; then
-	# printf '"%s" is already installed. Starting the program...\n' "$program_name"
-	
-	program_path=$(find_binary_from_package)
-
-	if [ -n "$program_path" ]; then
-		exec "$program_path" "$@"
-		exit 0
-	else
-		printf 'ERROR: The program "%s" is installed but its binary could not be found or is not executable.\n' "$program_name" >&2
-		exit 1
+	program_path="$(find_binary_from_package)"
+	if [[ -n "${program_path}" ]]; then
+		exec "${program_path}" "$@"
 	fi
+
+	printf 'ERROR: The program "%s" is installed but its binary could not be found or is not executable.\n' \
+		"${PROGRAM_NAME}" >&2
+	exit 1
+}
+
+
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
+
+if pacman -Q "${PACKAGE_NAME}" >/dev/null 2>&1; then
+	run_program "$@"
 fi
 
-printf '"%s" was not found or the package is not installed.\n' "$program_name"
+printf '"%s" was not found or the package is not installed.\n' "${PROGRAM_NAME}"
+printf '\nWould you like to install "%s"? [Y/n] ' "${PROGRAM_NAME}"
+read -r reply
 
-printf '\nWould you like to install "%s"? [Y/n] ' "$program_name"
-read -r REPLY
+reply="${reply:0:1}"
+reply="${reply,,}"
 
-REPLY=$(printf "%s" "$REPLY" | cut -c 1 | tr '[:upper:]' '[:lower:]')
-
-if [ "$REPLY" != "y" ] && [ "$REPLY" != "j" ]; then
+if [[ "${reply}" != "y" && "${reply}" != "j" ]]; then
 	printf 'Exiting...\n'
 	exit 1
 fi
 
-printf 'Performing installation using "%s".\n  This may take a while.\n\n' "$aur_helper"
+printf 'Performing installation using "%s".\n  This may take a while.\n\n' \
+	"${AUR_HELPER}"
 
-aur_helper_path=$(command -v "$aur_helper")
-
-if [ -z "$aur_helper_path" ]; then
-	printf 'ERROR: "%s" was not found. Please install it manually.\n' "$aur_helper" >&2
+aur_helper_path="$(command -v "${AUR_HELPER}" || true)"
+if [[ -z "${aur_helper_path}" ]]; then
+	printf 'ERROR: "%s" was not found. Please install it manually.\n' \
+		"${AUR_HELPER}" >&2
 	exit 1
 fi
 
-# Use sudo to run the AUR helper as a different user.
-sudo -u builduser "$aur_helper_path" --nouseask --removemake --cleanafter --noprogressbar --noconfirm -S "$package_name"
+sudo -u "${BUILD_USER}" "${aur_helper_path}" --nouseask --removemake \
+	--cleanafter --noprogressbar --noconfirm -S "${PACKAGE_NAME}"
 
-if pacman -Q "$package_name" >/dev/null 2>&1; then
-	printf '"%s" was successfully installed. Starting the program...\n' "$program_name"
-	program_path=$(find_binary_from_package)
-	if [ -n "$program_path" ]; then
-		exec "$program_path" "$@"
-		exit 0
-	else
-		printf 'ERROR: The program "%s" was installed but its binary could not be found or is not executable.\n' "$program_name" >&2
-		exit 1
-	fi
+if pacman -Q "${PACKAGE_NAME}" >/dev/null 2>&1; then
+	printf '"%s" was successfully installed. Starting the program...\n' \
+		"${PROGRAM_NAME}"
+	run_program "$@"
 else
-	printf 'Error during installation of "%s".\n' "$program_name" >&2
+	printf 'Error during installation of "%s".\n' "${PROGRAM_NAME}" >&2
 	exit 1
 fi
 

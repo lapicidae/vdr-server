@@ -1,165 +1,288 @@
 #!/bin/bash
-#/usr/local/bin/naludumper
+# shellcheck shell=bash
+#
+# Strip filler NALU packets from H.264 HD VDR recordings and regenerate index.
 
 
-# Check if another instance of script is running
-if pidof --help 2>&1 | grep -i busybox > /dev/null; then	# BusyBox version
-	pidof -s -o %PPID "$(basename "$0")" >/dev/null && echo >&2 "ERROR: Script '$(basename "$0")' already running" && exit 1
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
+
+readonly SCRIPT_NAME="${0##*/}"
+readonly DEFAULT_INPUT_DIR="/srv/vdr/video/"
+
+readonly DEBUG="${DEBUG:-false}"
+readonly SVDRP_IP="${SVDRP_IP:-127.0.0.1}"
+readonly SVDRP_PORT="${SVDRP_PORT:-6419}"
+readonly SKIP_SVDRP="${SKIP_SVDRP:-false}"
+readonly MIN_LEAD_TIME="${MIN_LEAD_TIME:-1200}"
+
+
+# -----------------------------------------------------------------------------
+# Functions
+# -----------------------------------------------------------------------------
+
+#######################################
+# Logs a message to syslog (and stdout when DEBUG=true).
+# Globals:
+#   DEBUG
+# Arguments:
+#   message: Message text to log (string).
+#######################################
+log() {
+	local message="${1}"
+
+	logger -e -p info "NaluDumper: ${message}"
+	if [[ "${DEBUG}" == "true" ]]; then
+		printf 'NaluDumper: %s\n' "${message}"
+	fi
+}
+
+#######################################
+# Aborts if a recording is active or starts within MIN_LEAD_TIME seconds.
+# Globals:
+#   SKIP_SVDRP
+#   SVDRP_IP
+#   SVDRP_PORT
+#   MIN_LEAD_TIME
+# Returns:
+#   0 if safe to continue; exits 0 if recording imminent, 1 on SVDRP error.
+#######################################
+check_upcoming_rec() {
+	if [[ "${SKIP_SVDRP}" == "true" ]]; then
+		return 0
+	fi
+
+	local svdrp_line rec_sec="" saw_250="false" saw_550="false"
+	while IFS= read -r svdrp_line; do
+		svdrp_line="${svdrp_line%$'\r'}"
+		case "${svdrp_line}" in
+			250\ *)
+				IFS=' ' read -r _ _ rec_sec _ <<< "${svdrp_line}"
+				saw_250="true"
+				;;
+			550\ *)
+				saw_550="true"
+				;;
+		esac
+	done < <(
+		{
+			printf 'NEXT rel\r\nQUIT\r\n' >&5
+			timeout 2 cat <&5
+		} 2>/dev/null 5<> "/dev/tcp/${SVDRP_IP}/${SVDRP_PORT}" || true
+	)
+
+	if [[ "${saw_550}" == "true" ]]; then
+		return 0
+	elif [[ "${saw_250}" != "true" || -z "${rec_sec}" \
+		|| ! "${rec_sec}" =~ ^-?[0-9]+$ ]]; then
+		log "Cannot connect to SVDRP or wrong answer!"
+		exit 1
+	elif (( rec_sec <= MIN_LEAD_TIME )); then
+		if (( rec_sec <= 0 )); then
+			log "Recording in progress... EXIT"
+		else
+			log "Upcoming recording in ${rec_sec} seconds... EXIT"
+		fi
+		exit 0
+	fi
+}
+
+#######################################
+# Checks whether a VDR recording directory contains H.264 HD video (>= 720p).
+# Globals:
+#   FFPROBE
+# Arguments:
+#   rec_dir: Path to the *.rec directory (string).
+# Returns:
+#   0 if H.264 HD, 1 otherwise.
+#######################################
+is_h264hd() {
+	local rec_dir="${1}"
+
+	if [[ -r "${rec_dir}/info" ]] \
+		&& grep -qE '^X 5 0B([[:space:]]|$)' "${rec_dir}/info"; then
+		return 0
+	fi
+
+	if [[ -n "${FFPROBE:-}" ]]; then
+		local first_vid key val codec="" width=0 height=0
+		first_vid="$(
+			find "${rec_dir}" -maxdepth 1 -type f -name "*.ts" -print \
+				| sort -nr | tail -n 1
+		)"
+		if [[ -z "${first_vid}" ]]; then
+			return 1
+		fi
+
+		while IFS='=' read -r key val; do
+			case "${key}" in
+				codec_name)
+					codec="${val}"
+					;;
+				width)
+					[[ "${val}" =~ ^[0-9]+$ ]] && width="${val}"
+					;;
+				height)
+					[[ "${val}" =~ ^[0-9]+$ ]] && height="${val}"
+					;;
+			esac
+		done < <(
+			nice -n 19 "${FFPROBE}" -v panic -i "${first_vid}" \
+				-select_streams v:0 -show_entries stream=codec_name,width,height \
+				-of default=noprint_wrappers=1 2>/dev/null || true
+		)
+
+		if [[ "${codec}" == "h264" ]] && (( width >= 1280 && height >= 720 )); then
+			return 0
+		fi
+	fi
+
+	return 1
+}
+
+
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
+
+# Check if another instance of this script is running.
+if pidof --help 2>&1 | grep -qi "busybox"; then
+	if pidof -s -o %PPID "${SCRIPT_NAME}" >/dev/null; then
+		printf "ERROR: Script '%s' already running\n" "${SCRIPT_NAME}" >&2
+		exit 1
+	fi
 else
-	pidof -s -x -o %PPID "$0" >/dev/null && echo >&2 "ERROR: Script '$(basename "$0")' already running" && exit 1
+	if pidof -s -x -o %PPID "$0" >/dev/null; then
+		printf "ERROR: Script '%s' already running\n" "${SCRIPT_NAME}" >&2
+		exit 1
+	fi
 fi
 
-# Check if naludump, vdr and ffprobe are installed
-command -v naludump >/dev/null 2>&1 || { echo >&2 "naludump is required but it's not installed. Aborting!"; exit 1; }
-command -v vdr >/dev/null 2>&1 || { echo >&2 "vdr is required but it's not installed. Aborting!"; exit 1; }
-command -v ffprobe >/dev/null 2>&1 && FFPROBE=$(command -v ffprobe)
+# Verify required binaries and optional ffprobe.
+if ! NALUD="$(command -v naludump)"; then
+	printf "naludump is required but it's not installed. Aborting!\n" >&2
+	exit 1
+fi
+if ! VDR="$(command -v vdr)"; then
+	printf "vdr is required but it's not installed. Aborting!\n" >&2
+	exit 1
+fi
+FFPROBE="$(command -v ffprobe || true)"
+readonly NALUD VDR FFPROBE
 
-# prevent core dumps
+# Prevent core dumps.
 ulimit -c 0
 
+TMP_DIR="$(mktemp -d --suffix='_naludump')"
+readonly TMP_DIR
+active_tmp_ts=""
 
-#DEBUG="true"
-#SVDRP_IP="127.0.0.1"
-#SVDRP_PORT="6419"
-#SKIP_SVDRP="true"
-MIN_LEAD_TIME="1200"
+trap 'log "KILLED"; rm -rf "${TMP_DIR}" "${active_tmp_ts}"; exit 130' SIGINT SIGTERM
+trap 'rm -rf "${TMP_DIR}" "${active_tmp_ts}"' EXIT
 
-
-INPUTDIR="$1"
-TMPDIR=$(mktemp -d --suffix="_naludump")
-NALUD=$(command -v naludump)
-VDR=$(command -v vdr)
-IFS=$'\n'
-
-
-
-function log {
-	if [ "${DEBUG:="false"}" = "true" ]; then
-		logger -e -p info "NaluDumper: $1"
-		echo "NaluDumper: $1"
-	else
-		logger -e -p info "NaluDumper: $1"
-	fi
-}
-
-function upcoming_rec {
-	if [ "${SKIP_SVDRP:="false"}" != "true" ]; then
-		local recsec
-		recsec="$({ echo -e "NEXT rel" >&5; timeout 1 cat <&5; } 2>/dev/null 5<> /dev/tcp/"${SVDRP_IP:="127.0.0.1"}"/"${SVDRP_PORT:="6419"}" | tail -n1 -q | grep -o '[^ ]*$' | sed 's/\r//g;s/\n//g' | xargs printf '%i')"
-		if [ -z "$recsec" ] || [[ $recsec != ?(-)+([0-9]) ]]; then
-			log "Cannot connect to SVDRP or wrong answer!"
-			exit 1
-		elif [ "$recsec" -le ${MIN_LEAD_TIME:="600"} ]; then
-			if [ "$recsec" -le 0 ]; then
-				log "Recording in progress... EXIT"
-			else
-				log "Upcoming recording in $recsec seconds... EXIT"
-			fi
-			exit 0
-		fi
-	fi
-}
-
-function is_h264hd {
-	local indir="$1"
-	local output
-	if grep -q "^X 5 0B*" "$indir/info"; then
-		output="true"
-	elif [ -n "$FFPROBE" ]; then
-		local first_vid
-		first_vid=$(find "$indir" -maxdepth 1 -type f -name "*.ts" -print | sort -nr | tail -1 | tr -d '\n')
-		local -a cdc_rsltn=()	# Codec & Resolution array (0=width 1=height 2=codec)
-		mapfile -t cdc_rsltn < <(nice -n 19 "$FFPROBE" -v panic -i "$first_vid" -select_streams v:0 -show_entries stream=codec_name,width,height -of default=noprint_wrappers=1:nokey=1 | sort | uniq)
-		if [ "${cdc_rsltn[0]}" -ge 1280 ] && [ "${cdc_rsltn[1]}" -ge 720 ] && [ "${cdc_rsltn[2]}" = "h264" ]; then
-			output="true"
-		fi
-	fi
-	echo -n "${output:="false"}"
-}
-
-
-
-# CleanUp on exit or error
-trap 'log KILLED; rm -rf "$TMPDIR"; exit 130' SIGINT SIGTERM
-trap 'rm -rf "$TMPDIR"' EXIT
-
-
-# Check input dir
-if [ -z "$INPUTDIR" ]; then
-	INPUTDIR="/srv/vdr/video/"
-	log "Using default directory '$INPUTDIR'"
+input_dir="${1:-}"
+if [[ -z "${input_dir}" ]]; then
+	input_dir="${DEFAULT_INPUT_DIR}"
+	log "Using default directory '${input_dir}'"
 fi
 
-if [ ! -d "$INPUTDIR" ]; then
-	log "'$INPUTDIR' not found, or not a directory!"
+if [[ ! -d "${input_dir}" ]]; then
+	log "'${input_dir}' not found, or not a directory!"
 	exit 1
 fi
 
+# Find .rec dirs without naludump.log, naludump.skip, or naludump-error.log.
+workdirs=()
+while IFS= read -r -d '' rec_path; do
+	if [[ -e "${rec_path}/naludump.log" \
+		|| -e "${rec_path}/naludump.skip" \
+		|| -e "${rec_path}/naludump-error.log" ]]; then
+		continue
+	fi
+	workdirs+=("$(realpath "${rec_path}")")
+done < <(find "${input_dir}" -type d -name "*.rec" -print0 | sort -z -n)
 
-# Find directories that do not contain 'naludump.log', 'naludump.skip' or 'naludump-error.log'
-mapfile -t workdir < <(find "$INPUTDIR" -type d -name "*.rec" '!' -exec sh -c 'ls -1 "$1" | grep -i -q -E "^naludump-error.log$|^naludump.log$|^naludump.skip$"' shell {} \; -print0 | xargs -0 -r realpath | sort -t '\0' -n)
-
-if [ ${#workdir[@]} -eq 0 ]; then
-    log "There's nothing to do."
-    exit 0
+if (( ${#workdirs[@]} == 0 )); then
+	log "There's nothing to do."
+	exit 0
 fi
 
+for rec_dir in "${workdirs[@]}"; do
+	check_upcoming_rec
+	rec_name="$(basename "$(dirname "${rec_dir}")")"
+	tmp_log="$(mktemp --tmpdir="${TMP_DIR}" --suffix='.log')"
+	rm -f "${tmp_log}"
 
-for RECDIR in "${workdir[@]}"; do
-	upcoming_rec
-	RECNAME=$(basename "$(dirname "$RECDIR")")
-	TMPLOG=$(mktemp --tmpdir="$TMPDIR" --suffix=".log")
-	rm -f "$TMPLOG"
+	if is_h264hd "${rec_dir}"; then
+		log "Working on '${rec_name}'..."
+		strip_failed="false"
 
-	if [ "$(is_h264hd "$RECDIR")" = "true" ]; then		# is recording in H.264 HD
-		log "Working on '$RECNAME'..."
-
-		for tsfile in "$RECDIR"/?????.ts; do
-			if [ -L "$tsfile" ]; then 
-				tsfile=$(readlink "$tsfile")
+		for ts_file in "${rec_dir}"/?????.ts; do
+			[[ -e "${ts_file}" || -L "${ts_file}" ]] || continue
+			if [[ -L "${ts_file}" ]]; then
+				ts_file="$(readlink "${ts_file}")"
 			fi
 
-			DIR=$(dirname "$tsfile")
-			FILE=$(basename "$tsfile")
-			TMPFILE=$(mktemp --tmpdir="$TMPDIR" --suffix="_nald.ts")
+			ts_dir="$(dirname "${ts_file}")"
+			ts_name="$(basename "${ts_file}")"
+			# Write temp file in ts_dir so mv -f is an atomic same-FS rename.
+			active_tmp_ts="${ts_dir}/.${ts_name}.naludump.tmp"
+			rm -f "${active_tmp_ts}"
 
-			rm -f "$TMPFILE"
-
-			nice -n 19 "$NALUD" "$DIR/$FILE" "$TMPFILE" >> "$TMPLOG" 2>&1
-			nalu_exit="$?"
-
-			if [ $nalu_exit -eq 0 ]; then
-				SIZE_ORG=$(stat -c "%s" "$DIR/$FILE")
-				SIZE_NEW=$(stat -c "%s" "$TMPFILE")
-				if [ "$SIZE_NEW" -lt "$SIZE_ORG" ]; then
-					SIZE_DIFF=$(numfmt --to=iec $((SIZE_ORG-SIZE_NEW)))
-					log "$RECNAME - $FILE: saved $SIZE_DIFF"
-					echo ">>> $SIZE_DIFF SAVED <<<" >> "$TMPLOG"
-					mv "$TMPFILE" "$DIR/$FILE"
-					if [ -e "$DIR/$FILE" ]; then
-						rm -f "$TMPFILE"
-					fi
+			if nice -n 19 "${NALUD}" "${ts_dir}/${ts_name}" "${active_tmp_ts}" \
+				>> "${tmp_log}" 2>&1; then
+				size_org="$(stat -c '%s' "${ts_dir}/${ts_name}")"
+				size_new="$(stat -c '%s' "${active_tmp_ts}")"
+				if (( size_new < size_org )); then
+					size_diff="$(numfmt --to=iec $((size_org - size_new)))"
+					log "${rec_name} - ${ts_name}: saved ${size_diff}"
+					printf '>>> %s SAVED <<<\n' "${size_diff}" >> "${tmp_log}"
+					chown --reference="${ts_dir}/${ts_name}" "${active_tmp_ts}" \
+						2>/dev/null || true
+					chmod --reference="${ts_dir}/${ts_name}" "${active_tmp_ts}" \
+						2>/dev/null || true
+					mv -f "${active_tmp_ts}" "${ts_dir}/${ts_name}"
 				else
-					log "$RECNAME - $FILE: nothing dumped"
-					echo ">>> NOTHING DUMPED <<<" >> "$TMPLOG"
-					rm -f "$TMPFILE"
+					log "${rec_name} - ${ts_name}: nothing dumped"
+					printf '>>> NOTHING DUMPED <<<\n' >> "${tmp_log}"
+					rm -f "${active_tmp_ts}"
 				fi
+				active_tmp_ts=""
 			else
-				log "ERROR stripping NALUs from recording $RECNAME"
-				echo "########## naludump finished unsuccessfull." >> "$TMPLOG"
-				cp -b "$TMPLOG" "$RECDIR/naludump-error.log"
-				continue 2
+				rm -f "${active_tmp_ts}"
+				active_tmp_ts=""
+				log "ERROR stripping NALUs from recording ${rec_name}"
+				printf '########## naludump finished unsuccessfull.\n' \
+					>> "${tmp_log}"
+				cp -b "${tmp_log}" "${rec_dir}/naludump-error.log"
+				chown --reference="${rec_dir}" "${rec_dir}/naludump-error.log" \
+					2>/dev/null || true
+				strip_failed="true"
+				break
 			fi
 		done
 
-		if grep -q "SAVED <<<$" "$TMPLOG"; then
-			log "$RECNAME: regenerate index..."
-			nice -n 19 "$VDR" --genindex="$RECDIR" >> "$TMPLOG" 2>&1 || \
+		if [[ "${strip_failed}" == "true" ]]; then
 			continue
 		fi
 
-		cp -b "$TMPLOG" "$RECDIR/naludump.log"
-		log "$RECNAME: finished stripping NALUs"
+		if grep -q "SAVED <<<$" "${tmp_log}"; then
+			log "${rec_name}: regenerate index..."
+			nice -n 19 "${VDR}" --genindex="${rec_dir}" >> "${tmp_log}" 2>&1 \
+				|| continue
+		fi
 
+		cp -b "${tmp_log}" "${rec_dir}/naludump.log"
+		chown --reference="${rec_dir}" "${rec_dir}/naludump.log" 2>/dev/null || true
+		log "${rec_name}: finished stripping NALUs"
+	else
+		log "${rec_name}: not H.264 HD, skipping"
+		touch "${rec_dir}/naludump.skip"
+		chown --reference="${rec_dir}" "${rec_dir}/naludump.skip" 2>/dev/null || true
 	fi
 done
+
+
+# vim: ts=4 sw=4 noet:
+# kate: space-indent off; indent-width 4; mixed-indent off;

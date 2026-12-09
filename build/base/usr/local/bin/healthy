@@ -1,24 +1,31 @@
 #!/bin/bash
-#/usr/local/bin/healthy
+# shellcheck shell=bash
 
 
-## Config
-vdrHost=${vdrHost:-"localhost"}
-svdrpPort=${svdrpPort:-"6419"}
-#pingTimeout=${pingTimeout:-"1"}
-svdrp_send=$(command -v svdrpsend)
-#tel_net=$(command -v telnet)
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
+
+readonly VDR_HOST="${vdrHost:-localhost}"
+readonly SVDRP_PORT="${svdrpPort:-6419}"
+SVDRP_SEND="$(command -v svdrpsend || true)"
+readonly SVDRP_SEND
 
 
-## Request
-mapfile -t svdrp_out < <( $svdrp_send -d "$vdrHost" -p "$svdrpPort" 'PING' 2>&1 )
-#mapfile -t svdrp_out < <( { echo 'PING' >&5; timeout "$pingTimeout" cat <&5; } 2>&1 5<> /dev/tcp/"$vdrHost"/"$svdrpPort" )
-#mapfile -t svdrp_out < <( { echo 'PING'; sleep "$pingTimeout"; } | $tel_net "$vdrHost" "$svdrpPort" 2>&1 )
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
 
+if [[ -z "${SVDRP_SEND}" ]]; then
+	printf 'ERROR: svdrpsend was not found in PATH.\n' >&2
+	exit 1
+fi
 
-## Analysis
-if [[ "${svdrp_out[*],,}" =~ 'alive' ]]; then
-    #printf 'VDR is alive... :-D\n'
+mapfile -t svdrp_out < <(
+	"${SVDRP_SEND}" -d "${VDR_HOST}" -p "${SVDRP_PORT}" 'PING' 2>&1
+)
+
+if [[ "${svdrp_out[*],,}" =~ alive ]]; then
 	exit 0
 else
 	printf 'Something is wrong here... >:(\n' >&2
@@ -27,3 +34,7 @@ else
 	printf '------------- END ------------\n' >&2
 	exit 1
 fi
+
+
+# vim: ts=4 sw=4 noet:
+# kate: space-indent off; indent-width 4; mixed-indent off;

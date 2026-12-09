@@ -1,227 +1,382 @@
 #!/bin/bash
-#/usr/local/bin/channels2m3u
+# shellcheck shell=bash
+#
+# Convert VDR channels.conf into an M3U playlist with optional logo lookup.
 
 
-## Config
-# vdrChannels='/mnt/config/channels.conf'		# default: '/var/lib/vdr/channels.conf'
-# m3uChannels='/mnt/cache/channels.m3u'			# default: '/var/cache/vdr/channels.m3u'
+# -----------------------------------------------------------------------------
+# Configuration
+# -----------------------------------------------------------------------------
 
-# hostName='myVDR'								# default: current hostname
-# strmPort="4567"								# stream (streamdev) url port port (default: 3000)
-# logoPort="7654"								# logo web server port (default: 8099)
+# Input/output files
+# vdrChannels='/mnt/config/channels.conf'	# default: '/var/lib/vdr/channels.conf'
+# m3uChannels='/mnt/cache/channels.m3u'		# default: '/var/cache/vdr/channels.m3u'
 
-# m3uBaseURL='http://example.com:3000/'			# vdr streamdev http (default: 'http://$hostName:$strmPort/')
+# Host and service ports
+# hostName='myVDR'							# default: current short hostname
+# strmPort='4567'							# streamdev HTTP port (default: 3000)
+# logoPort='7654'							# logo web server port (default: 8099)
 
-# m3uLogos='false'								# search for logos in "m3uLogoURL" (default: true)
-# m3uLogoTYPE='png'								# png/jpg (default: png)
-# m3uLogoURL='http://example.com/chlogos/'		# channel logo url (default: 'http://$hostName:$logoPort/channellogos/')
+# Stream base URL
+# m3uBaseURL='http://example.com:3000/'		# streamdev URL (default: 'http://$hostName:$strmPort/')
 
-# tvgChNo='123'									# Start with Channel Number (default: 1)
-# silent='true'									# Silent mode - no log output [true/false] (default: false)
-# logVerbose='true'								# More log output and also print to stderr [true/false] (default: false)
+# Channel logos
+# m3uLogos='false'							# probe logos at m3uLogoURL [true/false] (default: true)
+# m3uLogoTYPE='png'							# logo file extension: png/jpg (default: png)
+# m3uLogoURL='http://example.com/chlogos/'	# logo base URL (default: 'http://$hostName:$logoPort/channellogos/')
+# m3uLogoDir='/vdr/channellogos'			# local logo dir for O(1) lookup (default: '/vdr/channellogos' for local URL; set '' to force HTTP)
 
-
-## Do not change!
-start=$SECONDS
-
-# defaults
-hostName="${hostName:-$(hostname -s)}"
-strmPort="${strmPort:-"3000"}"
-logoPort="${logoPort:-"8099"}"
-
-vdrChannels="${vdrChannels:-"/var/lib/vdr/channels.conf"}"
-m3uChannels="${m3uChannels:-"/var/cache/vdr/channels.m3u"}"
-m3uBaseURL="${m3uBaseURL:-"http://$hostName:$strmPort/"}"
-
-m3uLogos="${m3uLogos:-"true"}"
-m3uLogoTYPE="${m3uLogoTYPE:-"png"}"
-m3uLogoURL="${m3uLogoURL:-"http://$hostName:$logoPort/channellogos/"}"
-
-outDIR=$(dirname "$m3uChannels")
-tvgChNo="${tvgChNo:-"1"}"
-silent="${silent:-"false"}"
-logVerbose="${logVerbose:-"false"}"
-
-PIDfile="/tmp/${0##*/}.pid"
-
-declare -a arrOutput
+# Playlist and logging options
+# tvgChNo='123'								# starting channel number (default: 1)
+# silent='true'								# suppress log output [true/false] (default: false)
+# logVerbose='true'							# verbose debug logging + stderr [true/false] (default: false)
 
 
-## CleanUp if killed
-trap 'printf "\n%s\n" "KILLED!"; rm -f "$PIDfile"; exit 130' INT
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
+
+readonly SCRIPT_NAME="channels2m3u"
+readonly HOST_NAME="${hostName:-$(hostname -s)}"
+readonly STRM_PORT="${strmPort:-3000}"
+readonly LOGO_PORT="${logoPort:-8099}"
+
+readonly VDR_CHANNELS="${vdrChannels:-/var/lib/vdr/channels.conf}"
+readonly M3U_CHANNELS="${m3uChannels:-/var/cache/vdr/channels.m3u}"
+
+_base_url="${m3uBaseURL:-http://${HOST_NAME}:${STRM_PORT}/}"
+readonly M3U_BASE_URL="${_base_url%/}"
+unset _base_url
+
+readonly M3U_LOGOS="${m3uLogos:-true}"
+readonly M3U_LOGO_TYPE="${m3uLogoTYPE:-png}"
+_logo_url="${m3uLogoURL:-http://${HOST_NAME}:${LOGO_PORT}/channellogos/}"
+readonly M3U_LOGO_URL="${_logo_url%/}"
+unset _logo_url
+
+if [[ -n "${m3uLogoDir+x}" ]]; then
+	readonly M3U_LOGO_DIR="${m3uLogoDir}"
+elif [[ "${M3U_LOGO_URL}" == "http://${HOST_NAME}:${LOGO_PORT}/channellogos" \
+	&& -d "/vdr/channellogos" ]]; then
+	readonly M3U_LOGO_DIR="/vdr/channellogos"
+else
+	readonly M3U_LOGO_DIR=""
+fi
+
+OUT_DIR="$(dirname "${M3U_CHANNELS}")"
+readonly OUT_DIR
+
+readonly INITIAL_CH_NO="${tvgChNo:-1}"
+readonly SILENT="${silent:-false}"
+readonly LOG_VERBOSE="${logVerbose:-false}"
+readonly PROBE_CONCURRENCY=16
+readonly PID_FILE="/tmp/${0##*/}.pid"
 
 
-## Functions
-_log() {
-	local input=${2:-"$1"}
-	local name='channels2m3u'
+# -----------------------------------------------------------------------------
+# Functions
+# -----------------------------------------------------------------------------
 
-	if [ "$silent" != 'true' ] || [ "$1" = 'err' ]; then
-		case "$1" in
-			err )	logger -e -p error "$name: $input"
-					printf 'ERROR: %s\n' "$input" 1>&2
-					;;
-			dbg )	if [ "$logVerbose" = 'true' ]; then
-						printf '%s\n' "$input"
-						logger -e -p debug "$name: $input"
-					fi
-					;;
-			* )		logger -e -p info "$name: $input"
-					[ "$logVerbose" = 'true' ] && printf '%s\n' "$input" 1>&2
+#######################################
+# Logs messages to syslog and optionally stderr, and exits if requested.
+# Globals:
+#   SCRIPT_NAME
+#   SILENT
+#   LOG_VERBOSE
+# Arguments:
+#   level: Log level ('err', 'dbg', or message text when only 1 arg is passed).
+#   message: Message text (string, optional).
+#   action: Optional 'exit' to terminate with status 1.
+#######################################
+log() {
+	local level="${1}"
+	local message="${2:-${1}}"
+	local action="${3:-}"
+
+	if [[ "${SILENT}" != "true" || "${level}" == "err" ]]; then
+		case "${level}" in
+			err)
+				logger -e -p error "${SCRIPT_NAME}: ${message}"
+				printf 'ERROR: %s\n' "${message}" >&2
+				;;
+			dbg)
+				if [[ "${LOG_VERBOSE}" == "true" ]]; then
+					printf '%s\n' "${message}"
+					logger -e -p debug "${SCRIPT_NAME}: ${message}"
+				fi
+				;;
+			*)
+				logger -e -p info "${SCRIPT_NAME}: ${message}"
+				if [[ "${LOG_VERBOSE}" == "true" ]]; then
+					printf '%s\n' "${message}" >&2
+				fi
+				;;
 		esac
 	fi
 
-	[ "$3" = 'exit' ] && exit 1
-}
-
-_rawurlencode() {
-	local input="${1,,}"	# input in lowercase
-
-	if command -v python3 >/dev/null 2>&1; then
-		python3 -c "from urllib.parse import quote, sys; print(quote(sys.argv[1]))" "$input"
-	else
-		local strlen=${#input}
-		local encoded=""
-		local pos c o
-
-		for (( pos=0 ; pos<strlen ; pos++ )); do
-			c=${input:$pos:1}
-			case "$c" in
-				[-_.~a-zA-Z0-9] )	o="$c" ;;
-				\ * )				printf -v o '%%%02x' "'$c" ;;
-				* )					o=$(printf '%s' "$c" | hexdump -v -e '/1 "_%02X"')
-									o=${o//'_'/'%'}
-			esac
-			encoded+="$o"
-		done
-		printf '%s' "$encoded"
+	if [[ "${action}" == "exit" ]]; then
+		exit 1
 	fi
 }
 
-_CheckURL () {
-	local input="$1"
+#######################################
+# URL-encodes a lowercased string in pure Bash without spawning subprocesses.
+# Lowercases in the caller's locale before switching to LC_ALL=C for UTF-8
+# byte-wise percent encoding matching RFC 3986 unreserved characters.
+# Arguments:
+#   input: String to encode (string).
+#   out_var: Name of caller variable to receive encoded result (string).
+#######################################
+raw_url_encode() {
+	local input="${1,,}"
+	local -n out_ref="${2}"
+	local LC_ALL="C"
+	local strlen="${#input}"
+	local encoded=""
+	local pos ch hex
 
-	if command -v wget >/dev/null 2>&1; then
-		wget --spider "$input" >/dev/null 2>&1		# wget seems to be faster (tested with busybox wget)
-	elif command -v curl >/dev/null 2>&1; then
-		curl --output /dev/null --silent --head --insecure --fail "$input"
-	else
-		return 1
+	for (( pos = 0; pos < strlen; pos++ )); do
+		ch="${input:${pos}:1}"
+		case "${ch}" in
+			[-_.~a-zA-Z0-9])
+				encoded+="${ch}"
+				;;
+			*)
+				printf -v hex '%%%02X' "'${ch}"
+				encoded+="${hex}"
+				;;
+		esac
+	done
+
+	# shellcheck disable=SC2034
+	out_ref="${encoded}"
+}
+
+#######################################
+# Probes remote logo URLs in parallel and marks reachable ones (HTTP 2xx).
+# Globals:
+#   PROBE_CONCURRENCY
+#   remote_candidates
+#   valid_remote_urls
+#######################################
+probe_remote_urls() {
+	if (( ${#remote_candidates[@]} == 0 )); then
+		return 0
 	fi
-	return $?
+
+	if command -v curl >/dev/null 2>&1; then
+		local url escaped_url http_code probed_url
+		while IFS=$'\t' read -r http_code probed_url; do
+			if [[ "${http_code}" =~ ^2[0-9]{2}$ ]]; then
+				valid_remote_urls["${probed_url}"]=1
+			fi
+		done < <(
+			{
+				printf 'head\nlocation\ninsecure\nsilent\n'
+				printf 'connect-timeout = 5\nmax-time = 10\n'
+				printf 'parallel\nparallel-max = %s\n' "${PROBE_CONCURRENCY}"
+				printf 'output = "/dev/null"\n'
+				printf 'write-out = "%%{http_code}\\t%%{url}\\n"\n'
+				for url in "${!remote_candidates[@]}"; do
+					escaped_url="${url//\\/\\\\}"
+					escaped_url="${escaped_url//\"/\\\"}"
+					printf 'url = "%s"\n' "${escaped_url}"
+				done
+			} | curl --config - 2>/dev/null || true
+		)
+	elif command -v wget >/dev/null 2>&1; then
+		local ok_url
+		while IFS= read -r ok_url; do
+			valid_remote_urls["${ok_url}"]=1
+		done < <(
+			printf '%s\0' "${!remote_candidates[@]}" \
+				| xargs -0 -r -P "${PROBE_CONCURRENCY}" -n 1 \
+					sh -c 'wget --spider -q "$1" && printf "%s\n" "$1"' _
+		)
+	fi
 }
 
 
-## PID handling
-if [ -f "$PIDfile" ] && ps -p "$(cat "$PIDfile")" > /dev/null; then		# ensure only one instance of script is running
-	_log err 'Another instance of this script is running!\n' exit
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
+
+start_time="${SECONDS}"
+
+# Ensure only one instance of the script is running before registering PID trap.
+if [[ -f "${PID_FILE}" ]] && ps -p "$(< "${PID_FILE}")" >/dev/null 2>&1; then
+	log err 'Another instance of this script is running!\n' exit
 else
-	printf '%s' "$$" > "$PIDfile"	# write script's PID to pid-file
+	printf '%s' "$$" > "${PID_FILE}"
 fi
 
+trap 'printf "\n%s\n" "KILLED!"; rm -f "${PID_FILE}"; exit 130' INT
+trap 'rm -f "${PID_FILE}"' EXIT
 
-## Check input and output file/dir
-[ ! -r "$vdrChannels" ] && _log err "cannot read '$vdrChannels'!" exit
-[ ! -s "$vdrChannels" ] && _log err "'$vdrChannels' is empty!" exit
-[ ! -w "$outDIR" ] && _log err "cannot write into '$outDIR'!" exit
-[ -e "$m3uChannels" ] && [ ! -w "$m3uChannels" ] && _log err "'$m3uChannels' is not writable!" exit
+# Validate input and output paths.
+[[ ! -r "${VDR_CHANNELS}" ]] \
+	&& log err "cannot read '${VDR_CHANNELS}'!" exit
+[[ ! -s "${VDR_CHANNELS}" ]] \
+	&& log err "'${VDR_CHANNELS}' is empty!" exit
+[[ ! -w "${OUT_DIR}" ]] \
+	&& log err "cannot write into '${OUT_DIR}'!" exit
+[[ -e "${M3U_CHANNELS}" && ! -w "${M3U_CHANNELS}" ]] \
+	&& log err "'${M3U_CHANNELS}' is not writable!" exit
 
-
-## Channels Array
-_log "Read file: $vdrChannels"
-mapfile -t arrayChannel < "$vdrChannels"
-
-
-## Remove slash at the end of URLs (if present)
-if [[ "${m3uBaseURL}" == */ ]]; then
-	m3uBaseURL="${m3uBaseURL::-1}"
+# Preload local channel logos once when a local directory is available.
+use_local_logos="false"
+declare -A local_logos=()
+if [[ "${M3U_LOGOS}" != "false" && -n "${M3U_LOGO_DIR}" \
+	&& -d "${M3U_LOGO_DIR}" && -r "${M3U_LOGO_DIR}" ]]; then
+	use_local_logos="true"
+	shopt -s nullglob
+	for logo_path in "${M3U_LOGO_DIR}"/*."${M3U_LOGO_TYPE}"; do
+		[[ -f "${logo_path}" ]] || continue
+		logo_file="${logo_path##*/}"
+		local_logos["${logo_file}"]=1
+	done
+	shopt -u nullglob
 fi
-if [[ "${m3uLogoURL}" == */ ]]; then
-	m3uLogoURL="${m3uLogoURL::-1}"
-fi
 
+log "Read file: ${VDR_CHANNELS}"
+mapfile -t channel_lines < "${VDR_CHANNELS}"
 
-## Prepare Output
-_log 'Converting...'
-for i in "${arrayChannel[@]}"; do
-	if [[ $i == ':'* ]]; then						# GroupTitle
-		tvgGroupTitle=$(sed -r 's/^@[0-9]* //' <<<"${i:1}")
-	elif [[ $i == *'OBSOLETE'* ]]; then	
-		_log dbg 'SKIP!'
+log 'Converting...'
+encoded_logo=""
+tvg_ch_no="${INITIAL_CH_NO}"
+tvg_group_title=""
+declare -a chan_ids=() chan_nos=() chan_names=() chan_bouquets=()
+declare -a chan_groups=() chan_radios=() chan_logos=()
+declare -A remote_candidates=() valid_remote_urls=()
+
+for line in "${channel_lines[@]}"; do
+	if [[ "${line}" == :* ]]; then
+		tvg_group_title="${line:1}"
+		if [[ "${tvg_group_title}" =~ ^@[0-9]*[[:space:]](.*)$ ]]; then
+			tvg_group_title="${BASH_REMATCH[1]}"
+		fi
+	elif [[ "${line}" == *OBSOLETE* ]]; then
+		if [[ "${LOG_VERBOSE}" == "true" ]]; then
+			log dbg 'SKIP!'
+		fi
 		continue
 	else
-		mapfile -d ':' -t chanArr <<<"$i"
+		IFS=':' read -ra chan_arr <<< "${line}"
 
-		# Channel & Bouquet Name
-		if [[ ${chanArr[0]} == *';'* ]]; then		# channel name present
-			mapfile -d ';' -t ChBouqArr <<<"${chanArr[0]//$','/';'}"	# replace commas with semicolons
-			tvgName="${ChBouqArr[0]}"
-			tvgBouquet="${ChBouqArr[-1]//$'\n'/}"	# always latest item & removed trailing line break (added by bash's here-string)
-		else	# use bouquet name as channel name
-			tvgName="${chanArr[0]}"
-			tvgBouquet="${chanArr[0]}"
-		fi
-
-		# ID
-		tvgID="${chanArr[3]}-${chanArr[10]}-${chanArr[11]}-${chanArr[9]}"
-
-		# GroupTitle
-		if [ -z "$tvgGroupTitle" ]; then			# bouquet name as goup title, if empty
-			tvgGroupTitle="$tvgBouquet"
-		fi
-
-		# Radio
-		if [ "${chanArr[5]}" == '0' ] || [ "${chanArr[5]}" == '1' ]; then
-			radio='true'
+		# Channel & bouquet name.
+		if [[ "${chan_arr[0]}" == *';'* ]]; then
+			IFS=';' read -ra ch_bouq_arr <<< "${chan_arr[0]//,/;}"
+			tvg_name="${ch_bouq_arr[0]}"
+			tvg_bouquet="${ch_bouq_arr[-1]}"
 		else
-			radio='false'
+			tvg_name="${chan_arr[0]}"
+			tvg_bouquet="${chan_arr[0]}"
 		fi
 
-		# Logo
-		tvgLogo='-1'
-		if [ "$m3uLogos" != 'false' ]; then
-			tvgNameClean=${tvgName//'/'/'_'}		# replace '/' with '_'
-			LogoURL="$m3uLogoURL/$(_rawurlencode "$tvgNameClean").$m3uLogoTYPE"
-			if _CheckURL "$LogoURL"; then
-				tvgLogo="$LogoURL"
+		# Channel ID and fallback group title.
+		tvg_id="${chan_arr[3]}-${chan_arr[10]}-${chan_arr[11]}-${chan_arr[9]}"
+		if [[ -z "${tvg_group_title}" ]]; then
+			tvg_group_title="${tvg_bouquet}"
+		fi
+
+		if [[ "${chan_arr[5]}" == "0" || "${chan_arr[5]}" == "1" ]]; then
+			radio="true"
+		else
+			radio="false"
+		fi
+
+		# Resolve local logo immediately or queue candidate URL for parallel probe.
+		tvg_logo=""
+		if [[ "${M3U_LOGOS}" != "false" ]]; then
+			tvg_name_clean="${tvg_name//'/'/'_'}"
+			if [[ "${use_local_logos}" == "true" ]]; then
+				if [[ -n "${local_logos[${tvg_name_clean,,}.${M3U_LOGO_TYPE}]+x}" ]]; then
+					raw_url_encode "${tvg_name_clean}" encoded_logo
+					tvg_logo="${M3U_LOGO_URL}/${encoded_logo}.${M3U_LOGO_TYPE}"
+				fi
+			else
+				raw_url_encode "${tvg_name_clean}" encoded_logo
+				logo_url="${M3U_LOGO_URL}/${encoded_logo}.${M3U_LOGO_TYPE}"
+				tvg_logo="${logo_url}"
+				remote_candidates["${logo_url}"]=1
 			fi
 		fi
 
-		# Merge
-		if [ "${radio}" != 'true' ]; then
-			printf -v m3uExtInf '#EXTINF:-1 tvg-id="%s" tvg-chno="%s" tvg-name="%s" tvg-logo="%s" group-title="%s",%s' "$tvgID" "$tvgChNo" "$tvgName" "$tvgLogo" "$tvgGroupTitle" "$tvgName"
-		else
-			printf -v m3uExtInf '#EXTINF:-1 tvg-id="%s" tvg-chno="%s" tvg-name="%s" radio="%s" tvg-logo="%s" group-title="%s",%s' "$tvgID" "$tvgChNo" "$tvgName" "$radio" "$tvgLogo" "$tvgGroupTitle" "$tvgName"
-		fi
+		chan_ids+=("${tvg_id}")
+		chan_nos+=("${tvg_ch_no}")
+		chan_names+=("${tvg_name}")
+		chan_bouquets+=("${tvg_bouquet}")
+		chan_groups+=("${tvg_group_title}")
+		chan_radios+=("${radio}")
+		chan_logos+=("${tvg_logo}")
 
-		m3uURL="$m3uBaseURL/$tvgID"
-
-		# Output
-		arrOutput+=( "$m3uExtInf" )
-		arrOutput+=( "$m3uURL" )
-
-		# Debug
-		_log dbg "$tvgChNo | $tvgGroupTitle | $tvgName | $tvgBouquet | $radio | $tvgID"
-		[ "$m3uLogos" != 'false' ] && _log dbg "Logo URL: $LogoURL"
-
-		((tvgChNo++))
+		((tvg_ch_no++))
 	fi
 done
 
+if (( ${#remote_candidates[@]} > 0 )); then
+	probe_remote_urls
+fi
 
-## Construct
-_log "Write file $m3uChannels"
+declare -a arr_output=()
+for idx in "${!chan_ids[@]}"; do
+	tvg_id="${chan_ids[idx]}"
+	tvg_ch_no="${chan_nos[idx]}"
+	tvg_name="${chan_names[idx]}"
+	tvg_bouquet="${chan_bouquets[idx]}"
+	tvg_group_title="${chan_groups[idx]}"
+	radio="${chan_radios[idx]}"
+	tvg_logo="${chan_logos[idx]}"
+	probe_url="${tvg_logo}"
+
+	if [[ "${M3U_LOGOS}" != "false" && "${use_local_logos}" != "true" ]]; then
+		if [[ -z "${valid_remote_urls[${tvg_logo}]+x}" ]]; then
+			tvg_logo=""
+		fi
+	fi
+
+	radio_attr=""
+	if [[ "${radio}" == "true" ]]; then
+		radio_attr=' radio="true"'
+	fi
+
+	logo_attr=""
+	if [[ -n "${tvg_logo}" ]]; then
+		logo_attr=" tvg-logo=\"${tvg_logo}\""
+	fi
+
+	printf -v m3u_ext_inf \
+		'#EXTINF:-1 tvg-id="%s" tvg-chno="%s" tvg-name="%s"%s%s group-title="%s",%s' \
+		"${tvg_id}" "${tvg_ch_no}" "${tvg_name}" "${radio_attr}" \
+		"${logo_attr}" "${tvg_group_title}" "${tvg_name}"
+
+	m3u_url="${M3U_BASE_URL}/${tvg_id}"
+	arr_output+=("${m3u_ext_inf}" "${m3u_url}")
+
+	if [[ "${LOG_VERBOSE}" == "true" ]]; then
+		log dbg \
+			"${tvg_ch_no} | ${tvg_group_title} | ${tvg_name} | ${tvg_bouquet} | ${radio} | ${tvg_id}"
+		if [[ "${M3U_LOGOS}" != "false" ]]; then
+			if [[ "${use_local_logos}" == "true" && -z "${tvg_logo}" ]]; then
+				raw_url_encode "${tvg_name//'/'/'_'}" encoded_logo
+				probe_url="${M3U_LOGO_URL}/${encoded_logo}.${M3U_LOGO_TYPE}"
+			fi
+			log dbg "Logo URL: ${probe_url}"
+		fi
+	fi
+done
+
+log "Write file ${M3U_CHANNELS}"
 {
 	printf '#EXTM3U tvg-shift="0"\n'
-	printf "%b\n" "${arrOutput[@]}"
-}  > "$m3uChannels"
+	if (( ${#arr_output[@]} > 0 )); then
+		printf '%b\n' "${arr_output[@]}"
+	fi
+} > "${M3U_CHANNELS}"
+
+duration=$(( SECONDS - start_time ))
+log "$(TZ=UTC printf 'DONE! [%(%H:%M:%S)T]\n' "${duration}")"
 
 
-## CleanUp
-rm -f "$PIDfile"
-
-
-## Done
-end=$SECONDS
-duration=$(( end - start ))
-_log "$(TZ=UTC printf 'DONE! [%(%H:%M:%S)T]\n' $duration)"
+# vim: ts=4 sw=4 noet:
+# kate: space-indent off; indent-width 4; mixed-indent off;

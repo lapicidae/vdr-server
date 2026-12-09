@@ -1,17 +1,34 @@
 #!/bin/bash
-#/usr/local/bin/contenv2env
+# shellcheck shell=bash
+#
+# Helper sourced by /etc/bash.bashrc to export unset s6 container env vars.
+# Keep all temporary variables prefixed with _contenv_ and unset them below,
+# and avoid readonly or exit because this script is sourced repeatedly.
 
-## Workaround:
-## Making subsequently defined container variables available in shell.
-## in bashrc: [ -r /usr/local/bin/contenv2env ] && . /usr/local/bin/contenv2env
 
-ENVDIR="/var/run/s6/container_environment"
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
 
-if [ -d "$ENVDIR" ]; then
-	for f in "$ENVDIR"/*; do
-		CONTVAR=$(basename "$f")
-		if [ -z "${!CONTVAR}" ] && [ "$CONTVAR" != "CWD" ]; then
-			export "$CONTVAR"="$(redirfd -r 0 "$f" cat)"
+_contenv_dir="/var/run/s6/container_environment"
+
+
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
+
+if [[ -d "${_contenv_dir}" ]]; then
+	for _contenv_file in "${_contenv_dir}"/*; do
+		[[ -f "${_contenv_file}" ]] || continue
+		_contenv_var="${_contenv_file##*/}"
+		if [[ -z "${!_contenv_var:-}" && "${_contenv_var}" != "CWD" ]]; then
+			export "${_contenv_var}=$(redirfd -r 0 "${_contenv_file}" cat)"
 		fi
 	done
 fi
+
+unset _contenv_dir _contenv_file _contenv_var
+
+
+# vim: ts=4 sw=4 noet:
+# kate: space-indent off; indent-width 4; mixed-indent off;

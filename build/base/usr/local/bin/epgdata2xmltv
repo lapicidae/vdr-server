@@ -1,75 +1,200 @@
 #!/bin/bash
-#/usr/local/bin/epgdata2xmltv
+# shellcheck shell=bash
+#
+# Convert VDR's epg.data into an XMLTV file (and optional gzip archive).
 
 
-## Config
-# epgVDR='/mnt/cache/epg.data'		# VDRs 'epg.data' file (default: '/var/cache/vdr/epg.data')
+# -----------------------------------------------------------------------------
+# Configuration
+# -----------------------------------------------------------------------------
+
+# Input/output files
+# epgVDR='/mnt/cache/epg.data'		# VDR epg.data file (default: '/var/cache/vdr/epg.data')
 # epgXMLTV='/mnt/cache/epg.xmltv'	# XMLTV output file (default: '/var/cache/vdr/epg.xmltv')
-# gZIP="true"						# create also a gziped file (same location as epgXMLTV output file)
+# gZIP='true'						# also create a gzipped .gz archive [true/false] (default: false)
 
-# epgLang='en'						# Should be the two-letter code such as 'en' or 'fr_FR' (default: de)
-# epgDays='14'						# Number of days for which epg is to be generated (default: 7)
-# splitDescription='true'			# Filter description and split into xmltv elements like 'credits' or 'keyword' (currently not supported by kodi) [true/false] (default: false)
-# silent='true'						# Silent mode - no log output [true/false] (default: false)
-# logVerbose='true'					# More log output and also print to stderr [true/false] (default: false)
-
-
-## Do not change!
-start=$SECONDS
-
-# defaults
-epgVDR="${epgVDR:-"/var/cache/vdr/epg.data"}"
-epgXMLTV="${epgXMLTV:-"/var/cache/vdr/epg.xmltv"}"
-epgLang="${epgLang:-"de"}"
-epgDays="${epgDays:-"7"}"
-splitDescription="${splitDescription:-"false"}"
-outDIR=$(dirname "$epgXMLTV")
-gZIP="${gZIP:-"false"}"
-silent="${silent:-"false"}"
-logVerbose="${logVerbose:-"false"}"
-PIDfile="/tmp/${0##*/}.pid"
-
-epochToday=$(date -d "$(date +'%Y-%m-%d')" +%s)
-epgUntil=$((epochToday + (epgDays * 86400)))		# epoch today (00:00) + epgDays in seconds
-
-TMPfile=$(mktemp --suffix="_epg.xmltv")
-
-declare -a arrChannel
-declare -a arrProgram
-declare -A arrProgramme
-
-# Correct arrangement in output file, based on 'https://github.com/XMLTV/xmltv/blob/master/xmltv.dtd'
-declare -a prgrmmArrangement=(start title sub-title desc credits date category keyword language country episode-num video audio rating star-rating review end)
-declare -a crdtsArrangement=(start director actor writer producer composer presenter commentator guest end)
+# Conversion and logging options
+# epgLang='en'						# language code e.g. 'en' or 'fr_FR' (default: de)
+# epgDays='14'						# number of days to generate EPG for (default: 7)
+# splitDescription='true'			# split description into XMLTV tags like credits/keyword [true/false] (default: false)
+# silent='true'						# suppress log output [true/false] (default: false)
+# logVerbose='true'					# verbose debug logging + stderr [true/false] (default: false)
 
 
-## CleanUp if killed
-trap 'printf "\n%s\n" "KILLED!"; rm -f "$PIDfile" "$TMPfile"; exit 130' INT
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
+
+readonly SCRIPT_NAME="epgdata2xmltv"
+readonly EPG_VDR="${epgVDR:-/var/cache/vdr/epg.data}"
+readonly EPG_XMLTV="${epgXMLTV:-/var/cache/vdr/epg.xmltv}"
+readonly EPG_LANG="${epgLang:-de}"
+readonly EPG_DAYS="${epgDays:-7}"
+readonly SPLIT_DESCRIPTION="${splitDescription:-false}"
+readonly GZIP_OUTPUT="${gZIP:-false}"
+readonly SILENT="${silent:-false}"
+readonly LOG_VERBOSE="${logVerbose:-false}"
+readonly NL=$'\n'
+
+OUT_DIR="$(dirname "${EPG_XMLTV}")"
+readonly OUT_DIR
+readonly PID_FILE="/tmp/${0##*/}.pid"
+
+EPOCH_TODAY="$(date -d "$(date +'%Y-%m-%d')" +%s)"
+readonly EPOCH_TODAY
+readonly EPG_UNTIL=$((EPOCH_TODAY + (EPG_DAYS * 86400)))
+
+# XMLTV element ordering from https://github.com/XMLTV/xmltv/blob/master/xmltv.dtd
+readonly -a PRGRMM_ARRANGEMENT=(
+	start title sub-title desc credits date category keyword language country
+	episode-num video audio rating star-rating review end
+)
+readonly -a CRDTS_ARRANGEMENT=(
+	start director actor writer producer composer presenter commentator guest end
+)
+
+declare -rA GENRE_MAP=(
+	['0F']='Undefiniert'
+	['10']='Film Drama (allgemein)'
+	['11']='Detektiv Thriller'
+	['12']='Abenteuer Western Krieg'
+	['13']='Science Fiction Fantasy Horror'
+	['14']='Comedy'
+	['15']='Soap Melodram Folklore'
+	['16']='Romanze'
+	['17']='Klassik Religiös Historisch Drama'
+	['18']='Erwachsen Drama'
+	['20']='Nachrichten (allgemein)'
+	['21']='Nachrichten Wetterbericht'
+	['22']='Nachrichten'
+	['23']='Dokumentation'
+	['24']='Diskussion Interview Debatte'
+	['30']='Quizshow (allgemein)'
+	['31']='Quizshow'
+	['32']='Variete Quizshow'
+	['33']='Talk Show'
+	['40']='Sport (allgemein)'
+	['41']='Sportveranstaltung (Olympia, WM, usw.)'
+	['42']='Sportsendung'
+	['43']='Fussball'
+	['44']='Tennis Squash'
+	['45']='Mannschaftssport (ausser Fussball)'
+	['46']='Athletik'
+	['47']='Motorsport'
+	['48']='Wassersport'
+	['49']='Wintersport'
+	['4A']='Reitsport'
+	['4B']='Kampfsport'
+	['50']='Kinder- und Jugendprogramm (allgemein)'
+	['51']='Vorschulprogramm'
+	['52']='Kinderprogramm (6 - 14)'
+	['53']='Kinderprogramm (10 - 16)'
+	['54']='Informations- Schulprogramm'
+	['55']='Trickfilme Puppen'
+	['60']='Musik Ballet Tanz (allgemein)'
+	['61']='Rock Pop'
+	['62']='Klassische Musik'
+	['63']='Volksmusik'
+	['64']='Jazz'
+	['65']='Oper Musical'
+	['66']='Ballett'
+	['70']='Kunst/Kultur'
+	['71']='Darstellende Kunst'
+	['72']='Bildende Kunst'
+	['73']='Religion'
+	['74']='Popkultur/traditionelle Kunst'
+	['75']='Literatur'
+	['76']='Film'
+	['77']='Experimentalfilm'
+	['78']='Live Konferenz'
+	['79']='Neue Medien'
+	['7A']='Kunst &amp; Kultur Magazin'
+	['7B']='Mode'
+	['80']='Sozial/Politik/Wirtschaft'
+	['81']='Magazin/Bericht/Dokumentation'
+	['82']='Wirtschaft/Soziales'
+	['83']='Bemerkenswerte Menschen'
+	['90']='Bildung/Wissenschaft/Sachkunde'
+	['91']='Natur/Tiere/Landschaft'
+	['92']='Technologie/Wissenschaft'
+	['93']='Medizin/Physiologie/Psychologie'
+	['94']='Ausland/Entdeckungsreise'
+	['95']='Sozial/Geisteswissenschaft'
+	['96']='Weiterbildung'
+	['97']='Sprachen'
+	['A0']='Hobby und Freizeit'
+	['A1']='Tourismus und Reise'
+	['A2']='Kunsthandwerk'
+	['A3']='Auto'
+	['A4']='Fitness und Gesundheit'
+	['A5']='Kochen'
+	['A6']='Werbung Shopping'
+	['A7']='Garten'
+	['B0']='Original Sprache'
+	['B1']='Schwarz Weiss'
+	['B2']='Unveröffentlicht'
+	['B3']='Live Übertragung'
+	['B4']='Plano-Stereoskopisch'
+	['B5']='Lokal/Regional'
+)
 
 
-## Functions
-_log () {
-	local input=${2:-"$1"}
-	local name='epgdata2xmltv'
-	if [ "$silent" != 'true' ] || [ "$1" = 'err' ]; then
-		case "$1" in
-			err )	logger -e -p error "$name: $input"
-					printf 'ERROR: %s\n' "$input" 1>&2
-					;;
-			dbg )	if [ "$logVerbose" = 'true' ]; then
-						printf '%b\n' "$input"
-						logger -e -p debug "$name: ${input//\\t}"
-					fi
-					;;
-			* )		logger -e -p info "$name: $input"
-					[ "$logVerbose" = 'true' ] && printf '%s\n' "$input" 1>&2
+# -----------------------------------------------------------------------------
+# Functions
+# -----------------------------------------------------------------------------
+
+#######################################
+# Logs messages to syslog and optionally stderr, and exits if requested.
+# Globals:
+#   SCRIPT_NAME
+#   SILENT
+#   LOG_VERBOSE
+# Arguments:
+#   level: Log level ('err', 'dbg', or message text when only 1 arg is passed).
+#   message: Message text (string, optional).
+#   action: Optional 'exit' to terminate with status 1.
+#######################################
+log() {
+	local level="${1}"
+	local message="${2:-${1}}"
+	local action="${3:-}"
+
+	if [[ "${SILENT}" != "true" || "${level}" == "err" ]]; then
+		case "${level}" in
+			err)
+				logger -e -p error "${SCRIPT_NAME}: ${message}"
+				printf 'ERROR: %s\n' "${message}" >&2
+				;;
+			dbg)
+				if [[ "${LOG_VERBOSE}" == "true" ]]; then
+					printf '%b\n' "${message}"
+					logger -e -p debug "${SCRIPT_NAME}: ${message//\\t}"
+				fi
+				;;
+			*)
+				logger -e -p info "${SCRIPT_NAME}: ${message}"
+				if [[ "${LOG_VERBOSE}" == "true" ]]; then
+					printf '%s\n' "${message}" >&2
+				fi
+				;;
 		esac
 	fi
-	[ "$3" = 'exit' ] && exit 1
+
+	if [[ "${action}" == "exit" ]]; then
+		exit 1
+	fi
 }
 
-_TEXTtoHTML () {				# Removal/replacement of some unusable characters (hopefully)
-	local input="$1"
+#######################################
+# Sanitizes EPG text into XML-safe HTML entities and normalized UTF-8.
+# Arguments:
+#   input_file: Path to input epg.data file (string).
+# Outputs:
+#   Filtered lines to stdout.
+#######################################
+text_to_html() {
+	local input_file="${1}"
+
 	sed \
 		-e 's/<br\/>/|/g' \
 		-e 's/\&/\&amp;/g' \
@@ -143,447 +268,456 @@ _TEXTtoHTML () {				# Removal/replacement of some unusable characters (hopefully
 		-e 's/\xC2\x9F/ /g' \
 		-e 's/\xEF\xBF\xBD/ /g' \
 		-e 's/[^[:print:]\r\t]//g' \
-		-e 's/ \{1,\}/ /g' "$input" | iconv --from-code=UTF-8 -c -s
+		-e 's/ \{1,\}/ /g' "${input_file}" | iconv --from-code=UTF-8 -c -s
 }
 
-_getGenreAsString () {		# Convert hex genre to labels
-	local input="${1^^}"
-	declare -A arrGenres
-	local genreUnknown='Unbekannt'
-	local arrGenres=(
-		['0F']='Undefiniert'
-		['10']='Film Drama (allgemein)'
-		['11']='Detektiv Thriller'
-		['12']='Abenteuer Western Krieg'
-		['13']='Science Fiction Fantasy Horror'
-		['14']='Comedy'
-		['15']='Soap Melodram Folklore'
-		['16']='Romanze'
-		['17']='Klassik Religös Historisch Drama'
-		['18']='Erwachsen Drama'
-		['20']='Nachrichten (allgemein)'
-		['21']='Nachrichten Wetterbericht'
-		['22']='Nachrichten'
-		['23']='Dokumentation'
-		['24']='Diskussion Interview Debatte'
-		['30']='Quizshow (allgemein)'
-		['31']='Quizshow'
-		['32']='Variete Quizshow'
-		['33']='Talk Show'
-		['40']='Sport (allgemein)'
-		['41']='Sportveranstaltung (Olympia, WM, usw.)'
-		['42']='Sportsendung'
-		['43']='Fussball'
-		['44']='Tennis Squash'
-		['45']='Mannschaftssport (ausser Fussball)'
-		['46']='Athletik'
-		['47']='Motorsport'
-		['48']='Wassersport'
-		['49']='Wintersport'
-		['4A']='Reitsport'
-		['4B']='Kampfsport'
-		['50']='Kinder- und Jugendprogramm (allgemein)'
-		['51']='Vorschulprogramm'
-		['52']='Kinderprogramm (6 - 14)'
-		['53']='Kinderprogramm (10 - 16)'
-		['54']='Informations- Schulprogramm'
-		['55']='Trickfilme Puppen'
-		['60']='Musik Ballet Tanz (allgemein)'
-		['61']='Rock Pop'
-		['62']='Klassische Musik'
-		['63']='Volksmusik'
-		['64']='Jazz'
-		['65']='Oper Musical'
-		['66']='Ballett'
-		['70']='Kunst/Kultur'
-		['71']='Darstellende Kunst'
-		['72']='Bildende Kunst'
-		['73']='Religion'
-		['74']='Popkultur/traditionelle Kunst'
-		['75']='Literatur'
-		['76']='Film'
-		['77']='Experimentalfilm'
-		['78']='Live Konferenz'
-		['79']='Neue Medien'
-		['7A']='Kunst &amp; Kultur Magazin'
-		['7B']='Mode'
-		['80']='Sozial/Politik/Wirtschaft'
-		['81']='Magazin/Bericht/Dukumentation'
-		['82']='Wirtschaft/Soziales'
-		['83']='Bemerkenswerte Menschen'
-		['90']='Bildung/Wissenschaft/Sachkunde'
-		['91']='Natur/Tiere/Landschaft'
-		['92']='Technologie/Wissenschaft'
-		['93']='Medizin/Physiologie/Psychologie'
-		['94']='Ausland/Entdeckungsreise'
-		['95']='Sozial/Geisteswissenschaft'
-		['96']='Weiterbildung'
-		['97']='Sprachen'
-		['A0']='Hobby und Freizeit'
-		['A1']='Tourismus und Reise'
-		['A2']='Kunsthandwerk'
-		['A3']='Auto'
-		['A4']='Fitness und Gesundheit'
-		['A5']='Kochen'
-		['A6']='Werbung Shopping'
-		['A7']='Garten'
-		['B0']='Original Sprache'
-		['B1']='Schwarz Weiss'
-		['B2']='Unveröffentlicht'
-		['B3']='Live Übertragung'
-		['B4']='Plano-Stereoskopisch'
-		['B5']='Lokal/Regional'
-	)
-	output=${arrGenres["$input"]}
+#######################################
+# Converts a DVB hex genre nibble code to an XMLTV <category> element.
+# Globals:
+#   GENRE_MAP
+#   EPG_LANG
+#   arr_programme
+# Arguments:
+#   hex_code: Two-character hex genre identifier (string).
+#######################################
+get_genre_as_string() {
+	local hex_code="${1^^}"
+	local label="Unbekannt"
 
-	if [ -z "$output" ]; then
-		local output=$genreUnknown
+	if [[ -n "${hex_code}" ]]; then
+		label="${GENRE_MAP[${hex_code}]:-Unbekannt}"
 	fi
 
-	#printf '%s' "$output"
-	arrProgramme[category]+='<category lang="'"$epgLang"'">'"$output"'</category>'
+	arr_programme[category]+="<category lang=\"${EPG_LANG}\">${label}</category>"
 }
 
-_descriptionFilter () {		# Breaks down the description to get extended information
-	local input="$1"
-	local credits
-	declare -a unsetArr crdtsActorArr crdtsCommentatorArr crdtsDirectorArr crdtsGuestArr crdtsPresenterArr crdtsProducerArr crdtsWriterArr epgDesc
+#######################################
+# Appends XML credit elements for a given XMLTV role tag into arr_programme.
+# Globals:
+#   NL
+#   arr_programme
+# Arguments:
+#   tag: XMLTV credit element name (string).
+#   ...: Credit names to emit.
+#######################################
+append_credit_tag() {
+	local tag="${1}"
+	shift
+	local person
 
-	mapfile -t epgDesc <<<"$input"
-	for ((DescNum=0; DescNum < ${#epgDesc[@]}; DescNum++)); do
-		case "${epgDesc[DescNum]}" in
-			#'FSK: '* )
-			#	local crdtsFSK=${epgDesc[DescNum]#*: }
-			#	unsetArr+=("$DescNum")
-			#;;
-			'Regie: '* )
-				local crdtsDirector=${epgDesc[DescNum]#*: }
-				crdtsDirector=${crdtsDirector//', '/$'\n'}
-				mapfile -t crdtsDirectorArr <<<"$crdtsDirector"
-				credits='true'
-				unsetArr+=("$DescNum")
-			;;
-			'Gast: '* | 'Gäste: '* )
-				local crdtsGuest=${epgDesc[DescNum]#*: }
-				crdtsGuest=${crdtsGuest//', '/$'\n'}
-				mapfile -t crdtsGuestArr <<<"$crdtsGuest"
-				credits='true'
-				unsetArr+=("$DescNum")
-			;;
-			'Moderator: '* )
-				local crdtsPresenter=${epgDesc[DescNum]#*: }
-				crdtsPresenter=${crdtsPresenter//', '/$'\n'}
-				mapfile -t crdtsPresenterArr <<<"$crdtsPresenter"
-				credits='true'
-				unsetArr+=("$DescNum")
-			;;
-			'Kommentar: '* )
-				local crdtsCommentator=${epgDesc[DescNum]#*: }
-				crdtsCommentator=${crdtsCommentator//', '/$'\n'}
-				mapfile -t crdtsCommentatorArr <<<"$crdtsCommentator"
-				credits='true'
-				unsetArr+=("$DescNum")
-			;;
-			'Darsteller: '* )
-				local crdtsActor=${epgDesc[DescNum]#*: }
-				if [[ $crdtsActor == *'('*')'* ]]; then
-					crdtsActor=${crdtsActor//'), '/$'\n'}
-					crdtsActor=${crdtsActor//' ('/'|'}
-					crdtsActor=${crdtsActor//')'/}
+	for person in "$@"; do
+		arr_programme["credits-${tag}"]+="<${tag}>${person}</${tag}>${NL}"
+	done
+}
+
+#######################################
+# Extracts structured metadata (credits, year, genre, flags) from EPG desc.
+# Globals:
+#   EPG_LANG
+#   NL
+#   CRDTS_ARRANGEMENT
+#   arr_programme
+# Arguments:
+#   description: Multi-line EPG description text (string).
+#######################################
+filter_description() {
+	local description="${1}"
+	local credits="false"
+	local cpr_date="" key_word="" cntry_name="" nbr_season="" nbr_episode=""
+	local vd_aspect="" vd_quality="" ad_stereo="" str_rating="" rvw_text=""
+	local crdts_director crdts_guest crdts_presenter crdts_commentator
+	local crdts_actor crdts_writer crdts_producer crdts_composer
+	local gen_cat vd_flag epg_desc_text actor_entry credit_key ep_num
+	local desc_idx unset_idx
+	local -a unset_arr=() epg_desc=()
+	local -a crdts_actor_arr=() crdts_commentator_arr=() crdts_director_arr=()
+	local -a crdts_guest_arr=() crdts_presenter_arr=() crdts_producer_arr=()
+	local -a crdts_writer_arr=() crdts_composer_arr=()
+
+	mapfile -t epg_desc <<< "${description}"
+	for (( desc_idx=0; desc_idx < ${#epg_desc[@]}; desc_idx++ )); do
+		case "${epg_desc[desc_idx]}" in
+			'Regie: '*)
+				crdts_director="${epg_desc[desc_idx]#*: }"
+				crdts_director="${crdts_director//', '/$'\n'}"
+				mapfile -t crdts_director_arr <<< "${crdts_director}"
+				credits="true"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Gast: '* | 'Gäste: '*)
+				crdts_guest="${epg_desc[desc_idx]#*: }"
+				crdts_guest="${crdts_guest//', '/$'\n'}"
+				mapfile -t crdts_guest_arr <<< "${crdts_guest}"
+				credits="true"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Moderator: '*)
+				crdts_presenter="${epg_desc[desc_idx]#*: }"
+				crdts_presenter="${crdts_presenter//', '/$'\n'}"
+				mapfile -t crdts_presenter_arr <<< "${crdts_presenter}"
+				credits="true"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Kommentar: '*)
+				crdts_commentator="${epg_desc[desc_idx]#*: }"
+				crdts_commentator="${crdts_commentator//', '/$'\n'}"
+				mapfile -t crdts_commentator_arr <<< "${crdts_commentator}"
+				credits="true"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Darsteller: '*)
+				crdts_actor="${epg_desc[desc_idx]#*: }"
+				if [[ "${crdts_actor}" == *'('*')'* ]]; then
+					crdts_actor="${crdts_actor//'), '/$'\n'}"
+					crdts_actor="${crdts_actor//' ('/'|'}"
+					crdts_actor="${crdts_actor//')'/}"
 				else
-					crdtsActor=${crdtsActor//', '/$'\n'}
+					crdts_actor="${crdts_actor//', '/$'\n'}"
 				fi
-				mapfile -t crdtsActorArr <<<"$crdtsActor"
-				credits='true'
-				unsetArr+=("$DescNum")
-			;;
-			'Drehbuch: '* | 'Buch: '* | 'Autor: ' | 'Buch/Autor: '* )
-				local crdtsWriter=${epgDesc[DescNum]#*: }
-				crdtsWriter=${crdtsWriter//', '/$'\n'}
-				crdtsWriter=${crdtsWriter//' und '/$'\n'}
-				mapfile -t crdtsWriterArr <<<"$crdtsWriter"
-				credits='true'
-				unsetArr+=("$DescNum")
-			;;
-			'Produzent: '* )
-				local crdtsProducer=${epgDesc[DescNum]#*: }
-				crdtsProducer=${crdtsProducer//', '/$'\n'}
-				mapfile -t crdtsProducerArr <<<"$crdtsProducer"
-				credits='true'
-				unsetArr+=("$DescNum")
-			;;
-			'Musik: '* )
-				local crdtsComposer=${epgDesc[DescNum]#*: }
-				crdtsComposer=${crdtsComposer//', '/$'\n'}
-				mapfile -t crdtsComposerArr <<<"$crdtsComposer"
-				credits='true'
-				unsetArr+=("$DescNum")
-			;;
-			'Jahr: '* )
-				local cprDate=${epgDesc[DescNum]#*: }
-				unsetArr+=("$DescNum")
-			;;
-			'Genre: '* | 'Kategorie: '* )
-				local genCat=${epgDesc[DescNum]#*: }
-				genCat=${genCat//' '/'-'}
-				if [ -n "$keyWord" ]; then
-					keyWord="${genCat,,} $keyWord"
+				mapfile -t crdts_actor_arr <<< "${crdts_actor}"
+				credits="true"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Drehbuch: '* | 'Buch: '* | 'Autor: '* | 'Buch/Autor: '*)
+				crdts_writer="${epg_desc[desc_idx]#*: }"
+				crdts_writer="${crdts_writer//', '/$'\n'}"
+				crdts_writer="${crdts_writer//' und '/$'\n'}"
+				mapfile -t crdts_writer_arr <<< "${crdts_writer}"
+				credits="true"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Produzent: '*)
+				crdts_producer="${epg_desc[desc_idx]#*: }"
+				crdts_producer="${crdts_producer//', '/$'\n'}"
+				mapfile -t crdts_producer_arr <<< "${crdts_producer}"
+				credits="true"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Musik: '*)
+				crdts_composer="${epg_desc[desc_idx]#*: }"
+				crdts_composer="${crdts_composer//', '/$'\n'}"
+				mapfile -t crdts_composer_arr <<< "${crdts_composer}"
+				credits="true"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Jahr: '*)
+				cpr_date="${epg_desc[desc_idx]#*: }"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Genre: '* | 'Kategorie: '*)
+				gen_cat="${epg_desc[desc_idx]#*: }"
+				gen_cat="${gen_cat//' '/'-'}"
+				if [[ -n "${key_word}" ]]; then
+					key_word="${gen_cat,,} ${key_word}"
 				else
-					local keyWord=${genCat,,}
+					key_word="${gen_cat,,}"
 				fi
-				unsetArr+=("$DescNum")
-			;;
-			'Land: '* )
-				local cntryName=${epgDesc[DescNum]#*: }
-				unsetArr+=("$DescNum")
-			;;
-			'Staffel: '* )
-				local nbrSeason=${epgDesc[DescNum]#*: }
-				unsetArr+=("$DescNum")
-			;;
-			'Staffelfolge: '* )
-				local nbrEpisode=${epgDesc[DescNum]#*: }
-				unsetArr+=("$DescNum")
-			;;
-			'Flags: '* )
-				local vdFlag=${epgDesc[DescNum]#*: }
-				vdFlag=${vdFlag//[\[\]]/}
-				if [[ $vdFlag =~ ^[0-9]+:[0-9]+$ ]]; then
-					local vdAspect=$vdFlag
+				unset_arr+=("${desc_idx}")
+				;;
+			'Land: '*)
+				cntry_name="${epg_desc[desc_idx]#*: }"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Staffel: '*)
+				nbr_season="${epg_desc[desc_idx]#*: }"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Staffelfolge: '*)
+				nbr_episode="${epg_desc[desc_idx]#*: }"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Flags: '*)
+				vd_flag="${epg_desc[desc_idx]#*: }"
+				vd_flag="${vd_flag//[\[\]]/}"
+				if [[ "${vd_flag}" =~ ^[0-9]+:[0-9]+$ ]]; then
+					vd_aspect="${vd_flag}"
 				else
-					local vdQuality=$vdFlag
+					vd_quality="${vd_flag}"
 				fi
-				unsetArr+=("$DescNum")
-			;;
-			'Audio: '* )
-				local adStereo=${epgDesc[DescNum]#*: }
-				adStereo=${adStereo,,}
-				unsetArr+=("$DescNum")
-			;;
-			'»GOLDTIPP« '* | '»TOPTIPP« '* | '»TIPP« '* )
-				local strRating='true'
-				local rvwText=${epgDesc[DescNum]#*« }
-				unsetArr+=("$DescNum")
-			;;
-			'Episode: '* | 'Folge: '* | 'Kamera: '* | 'Kurzname: '* | 'Serie: '* | 'Staffelfolgen: '* )		# CleanUp
-				unsetArr+=("$DescNum")
+				unset_arr+=("${desc_idx}")
+				;;
+			'Audio: '*)
+				ad_stereo="${epg_desc[desc_idx]#*: }"
+				ad_stereo="${ad_stereo,,}"
+				unset_arr+=("${desc_idx}")
+				;;
+			'»GOLDTIPP« '* | '»TOPTIPP« '* | '»TIPP« '*)
+				str_rating="true"
+				rvw_text="${epg_desc[desc_idx]#*« }"
+				unset_arr+=("${desc_idx}")
+				;;
+			'Episode: '* | 'Folge: '* | 'Kamera: '* | 'Kurzname: '* \
+				| 'Serie: '* | 'Staffelfolgen: '*)
+				unset_arr+=("${desc_idx}")
+				;;
 		esac
 	done
 
-	# remove "Genre (Country YEAR)" line
-	if [[ ${epgDesc[0]} =~ \(.*[[:blank:]][0-9]{4}\)$ ]]; then
-		unsetArr+=(0)
+	# Remove "Genre (Country YEAR)" header line if present.
+	if [[ "${epg_desc[0]:-}" =~ \(.*[[:blank:]][0-9]{4}\)$ ]]; then
+		unset_arr+=(0)
 	fi
 
-	# Remove matches from array
-	for nst in "${unsetArr[@]}"; do
-		unset "epgDesc[$nst]"
+	for unset_idx in "${unset_arr[@]}"; do
+		unset "epg_desc[${unset_idx}]"
 	done
 
-	if [ -n "${epgDesc[*]}" ]; then
-		local epgDescTEXT
-		printf -v epgDescTEXT '%s\n' "${epgDesc[@]}"
-		arrProgramme[desc]+='<desc lang="'"$epgLang"'">\n'"$epgDescTEXT"'</desc>'
+	if [[ -n "${epg_desc[*]}" ]]; then
+		printf -v epg_desc_text '%s\n' "${epg_desc[@]}"
+		arr_programme[desc]+="<desc lang=\"${EPG_LANG}\">${NL}${epg_desc_text}</desc>"
 	fi
 
-	# Output credits
-	if [ "$credits" == 'true' ]; then
-		arrProgramme[credits-start]+='<credits>\n'														# start
-		if [ -n "${crdtsDirectorArr[*]}" ]; then
-			for drctr in "${crdtsDirectorArr[@]}"; do
-				arrProgramme[credits-director]+='<director>'"$drctr"'</director>\n'						# director
-			done
-		fi
-		for ctr in "${crdtsActorArr[@]}"; do
-			if [[ $ctr == *'|'* ]]; then
-				arrProgramme[credits-actor]+='<actor role="'"${ctr[*]#*|}"'">'"${ctr%|*}"'</actor>\n'	# actor
+	if [[ "${credits}" == "true" ]]; then
+		arr_programme[credits-start]+="<credits>${NL}"
+		append_credit_tag "director" "${crdts_director_arr[@]}"
+		for actor_entry in "${crdts_actor_arr[@]}"; do
+			if [[ "${actor_entry}" == *'|'* ]]; then
+				arr_programme[credits-actor]+="<actor role=\"${actor_entry#*|}\">${actor_entry%|*}</actor>${NL}"
 			else
-				arrProgramme[credits-actor]+='<actor>'"$ctr"'</actor>\n'								# actor
+				arr_programme[credits-actor]+="<actor>${actor_entry}</actor>${NL}"
 			fi
 		done
-		if [ -n "${crdtsWriterArr[*]}" ]; then
-			for wrtr in "${crdtsWriterArr[@]}"; do
-				arrProgramme[credits-writer]+='<writer>'"$wrtr"'</writer>\n'							# writer
-			done
-		fi
-		if [ -n "${crdtsProducerArr[*]}" ]; then
-			for prdcr in "${crdtsProducerArr[@]}"; do
-				arrProgramme[credits-producer]+='<producer>'"$prdcr"'</producer>\n'						# producer
-			done
-		fi
-		if [ -n "${crdtsComposerArr[*]}" ]; then
-			for cmpsr in "${crdtsComposerArr[@]}"; do
-				arrProgramme[credits-composer]+='<composer>'"$cmpsr"'</composer>\n'						# composer
-			done
-		fi
-		if [ -n "${crdtsPresenterArr[*]}" ]; then
-			for prsntr in "${crdtsPresenterArr[@]}"; do
-				arrProgramme[credits-presenter]+='<presenter>'"$prsntr"'</presenter>\n'					# presenter
-			done
-		fi
-		if [ -n "${crdtsCommentatorArr[*]}" ]; then
-			for cmmnttr in "${crdtsCommentatorArr[@]}"; do
-				arrProgramme[credits-commentator]+='<commentator>'"$cmmnttr"'</commentator>\n'			# commentator
-			done
-		fi
-		if [ -n "${crdtsGuestArr[*]}" ]; then
-			for gst in "${crdtsGuestArr[@]}"; do
-				arrProgramme[credits-guest]+='<guest>'"$gst"'</guest>\n'								# guest
-			done
-		fi			
-		arrProgramme[credits-end]+='</credits>'															# end
+		append_credit_tag "writer" "${crdts_writer_arr[@]}"
+		append_credit_tag "producer" "${crdts_producer_arr[@]}"
+		append_credit_tag "composer" "${crdts_composer_arr[@]}"
+		append_credit_tag "presenter" "${crdts_presenter_arr[@]}"
+		append_credit_tag "commentator" "${crdts_commentator_arr[@]}"
+		append_credit_tag "guest" "${crdts_guest_arr[@]}"
+		arr_programme[credits-end]+='</credits>'
 	fi
 
-	#add to credits array
-	for rrngmnt in "${crdtsArrangement[@]}"; do
-		if [ -n "${arrProgramme[credits-$rrngmnt]}"  ]; then
-			arrProgramme[credits]+="${arrProgramme[credits-$rrngmnt]}"
+	for credit_key in "${CRDTS_ARRANGEMENT[@]}"; do
+		if [[ -n "${arr_programme[credits-${credit_key}]:-}" ]]; then
+			arr_programme[credits]+="${arr_programme[credits-${credit_key}]}"
 		fi
 	done
 
-	[ -n "$cprDate" ] && arrProgramme[date]+='<date>'"$cprDate"'</date>'
-	[ -n "$keyWord" ] && arrProgramme[keyword]+='<keyword lang="'"$epgLang"'">'"$keyWord"'</keyword>'
-	[ -n "$cntryName" ] && arrProgramme[country]+='<country lang="'"$epgLang"'">'"$cntryName"'</country>'
-	if [ -n "$nbrSeason" ] && [ -n "$nbrEpisode" ]; then
-		arrProgramme[episode-num]+=$(
-			printf '<episode-num system="xmltv_ns">%d.%d.</episode-num>\n' $(( (nbrSeason-1) < 0 ? 0 : (nbrSeason-1) )) $(( (nbrEpisode-1) < 0 ? 0 : (nbrEpisode-1) )) 
-			printf '<episode-num system="onscreen">S%02dE%02d</episode-num>\n' "$nbrSeason" "$nbrEpisode"
-		)
+	if [[ -n "${cpr_date}" ]]; then
+		arr_programme[date]+="<date>${cpr_date}</date>"
 	fi
-	[ -n "$vdAspect" ] && arrProgramme[video]+='<video><aspect>'"$vdAspect"'</aspect></video>'
-	[ -n "$vdQuality" ] && arrProgramme[video]+='<video><quality>'"$vdQuality"'</quality></video>'
-	[ -n "$adStereo" ] && arrProgramme[audio]+='<audio><stereo>'"$adStereo"'</stereo></audio>'
-	[ -n "$strRating" ] && arrProgramme[star-rating]+='<star-rating><value>1/1</value></star-rating>'
-	[ -n "$rvwText" ] && arrProgramme[review]+='<review type="text" lang="'"$epgLang"'">'"$rvwText"'</review>'
+	if [[ -n "${key_word}" ]]; then
+		arr_programme[keyword]+="<keyword lang=\"${EPG_LANG}\">${key_word}</keyword>"
+	fi
+	if [[ -n "${cntry_name}" ]]; then
+		arr_programme[country]+="<country lang=\"${EPG_LANG}\">${cntry_name}</country>"
+	fi
+	if [[ "${nbr_season}" =~ ^[0-9]+$ && "${nbr_episode}" =~ ^[0-9]+$ ]]; then
+		printf -v ep_num \
+			'<episode-num system="xmltv_ns">%d.%d.</episode-num>\n<episode-num system="onscreen">S%02dE%02d</episode-num>' \
+			$(( (nbr_season - 1) < 0 ? 0 : (nbr_season - 1) )) \
+			$(( (nbr_episode - 1) < 0 ? 0 : (nbr_episode - 1) )) \
+			"${nbr_season}" "${nbr_episode}"
+		arr_programme[episode-num]+="${ep_num}"
+	fi
+	if [[ -n "${vd_aspect}" || -n "${vd_quality}" ]]; then
+		arr_programme[video]+="<video>"
+		if [[ -n "${vd_aspect}" ]]; then
+			arr_programme[video]+="<aspect>${vd_aspect}</aspect>"
+		fi
+		if [[ -n "${vd_quality}" ]]; then
+			arr_programme[video]+="<quality>${vd_quality}</quality>"
+		fi
+		arr_programme[video]+="</video>"
+	fi
+	if [[ -n "${ad_stereo}" ]]; then
+		arr_programme[audio]+="<audio><stereo>${ad_stereo}</stereo></audio>"
+	fi
+	if [[ -n "${str_rating}" ]]; then
+		arr_programme[star-rating]+='<star-rating><value>1/1</value></star-rating>'
+	fi
+	if [[ -n "${rvw_text}" ]]; then
+		arr_programme[review]+="<review type=\"text\" lang=\"${EPG_LANG}\">${rvw_text}</review>"
+	fi
 }
 
 
-## PID handling
-if [ -f "$PIDfile" ] && ps -p "$(cat "$PIDfile")" > /dev/null; then		# ensure only one instance of script is running
-	_log err 'Another instance of this script is running!\n' exit
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
+
+start_time="${SECONDS}"
+
+# Ensure only one instance is running before installing PID cleanup traps.
+if [[ -f "${PID_FILE}" ]] && ps -p "$(< "${PID_FILE}")" >/dev/null 2>&1; then
+	log err 'Another instance of this script is running!\n' exit
 else
-	printf '%s' "$$" > "$PIDfile"	# write script's PID to pid-file
+	printf '%s' "$$" > "${PID_FILE}"
 fi
 
+tmp_prog="$(mktemp --suffix='_prog.xmltv')"
+tmp_xmltv=""
+trap 'exec 3>&- 2>/dev/null || true; printf "\n%s\n" "KILLED!"; rm -f "${PID_FILE}" "${tmp_prog}" "${tmp_xmltv}"; exit 130' INT
+trap 'exec 3>&- 2>/dev/null || true; rm -f "${PID_FILE}" "${tmp_prog}" "${tmp_xmltv}"' EXIT
 
-## Check input and output file/dir
-[ ! -r "$epgVDR" ] && _log err "cannot read '$epgVDR'!" exit
-[ ! -s "$epgVDR" ] && _log err "'$epgVDR' is empty!" exit
-[ ! -w "$outDIR" ] && _log err "cannot write into '$outDIR'!" exit
-[ -e "$epgXMLTV" ] && [ ! -w "$epgXMLTV" ] && _log err "'$epgXMLTV' is not writable!" exit
+# Validate input and output paths.
+[[ ! -r "${EPG_VDR}" ]] \
+	&& log err "cannot read '${EPG_VDR}'!" exit
+[[ ! -s "${EPG_VDR}" ]] \
+	&& log err "'${EPG_VDR}' is empty!" exit
+[[ ! -w "${OUT_DIR}" ]] \
+	&& log err "cannot write into '${OUT_DIR}'!" exit
+[[ -e "${EPG_XMLTV}" && ! -w "${EPG_XMLTV}" ]] \
+	&& log err "'${EPG_XMLTV}' is not writable!" exit
 
+log "Read file: ${EPG_VDR}"
+log 'Converting...'
+if [[ "${LOG_VERBOSE}" == "true" ]]; then
+	log dbg 'Working on Channel:'
+fi
 
-## Convertion
-# Load filtered source file into array
-_log "Read file: $epgVDR"
-mapfile -t arrayFile < <(_TEXTtoHTML "$epgVDR")
+skip_event="false"
+prev_was_e="false"
+pending_channel_emitted="true"
+pending_channel_name=""
+pending_event_raw=""
+epg_channel_id=""
+declare -a arr_channel=()
+declare -A arr_programme=()
 
-# Split file array
-_log 'Converting...'
-_log dbg 'Working on Channel:'
-for ((index=0; index < ${#arrayFile[@]}; index++)); do
-	case "${arrayFile[index]::2}" in
-		'C ' )		# Channel
-			if [ "${arrayFile[index+1]::1}" == 'c' ]; then
-				_log dbg ">> SKIPPED: Channel '${arrayFile[index]:2}' has no EPG!"
+exec 3>"${tmp_prog}"
+
+while IFS= read -r line; do
+	if [[ "${skip_event}" == "true" && "${line}" != "e" \
+		&& "${line}" != c* && "${line}" != "C "* ]]; then
+		continue
+	fi
+
+	case "${line::2}" in
+		'C ')
+			IFS=' ' read -r _ epg_channel_id pending_channel_name <<< "${line}"
+			pending_channel_emitted="false"
+			skip_event="false"
+			prev_was_e="false"
+			arr_programme=()
+			;;
+		'E ')
+			if [[ "${pending_channel_emitted}" == "false" ]]; then
+				if [[ "${LOG_VERBOSE}" == "true" ]]; then
+					log dbg ">> ${pending_channel_name}"
+				fi
+				arr_channel+=(
+					"<channel id=\"${epg_channel_id}\">${NL}<display-name lang=\"${EPG_LANG}\">${pending_channel_name}</display-name>${NL}</channel>"
+				)
+				pending_channel_emitted="true"
+			fi
+			arr_programme=()
+			skip_event="false"
+			prev_was_e="true"
+			pending_event_raw="${line:2}"
+
+			IFS=' ' read -r _ _ epg_start epg_duration _ <<< "${line}"
+			if [[ ! "${epg_start}" =~ ^[0-9]+$ \
+				|| ! "${epg_duration}" =~ ^[0-9]+$ ]]; then
+				skip_event="true"
 				continue
 			fi
-			mapfile -t epgChannel <<<"${arrayFile[index]//' '/$'\n'}"
-			epgChannelID=${epgChannel[1]}
-			epgChannelNAME=${epgChannel[*]:2}
-			_log dbg ">> $epgChannelNAME"
-			arrChannel+=( '<channel id="'"$epgChannelID"'">\n<display-name lang="'"$epgLang"'">'"$epgChannelNAME"'</display-name>\n</channel>' )
-		;;
-		'E ' )		# Event
-			if [ "${arrayFile[index+1]::1}" == 'e' ]; then
-				_log dbg "\tSKIPPED: Event '${arrayFile[index]:2}' is empty!"
-				skipEvent="true"
+			if (( EPG_UNTIL < epg_start )); then
+				if [[ "${LOG_VERBOSE}" == "true" ]]; then
+					log dbg \
+						"\tSKIPPED: Event '${pending_event_raw}' is more than '${EPG_DAYS}' Day(s) in the future."
+				fi
+				skip_event="true"
 				continue
 			fi
-			mapfile -t epgEvent <<<"${arrayFile[index]//' '/$'\n'}"
-			if [ $epgUntil -lt "${epgEvent[2]}" ]; then
-				_log dbg "\tSKIPPED: Event '${arrayFile[index]:2}' is more than '$epgDays' Day(s) in the future."
-				skipEvent="true"
-				continue
+			printf -v epg_time_start '%(%Y%m%d%H%M%S %z)T' "${epg_start}"
+			printf -v epg_time_stop '%(%Y%m%d%H%M%S %z)T' \
+				"$(( epg_start + epg_duration ))"
+			arr_programme[start]+="<programme start=\"${epg_time_start}\" stop=\"${epg_time_stop}\" channel=\"${epg_channel_id}\">"
+			;;
+		'T ')
+			prev_was_e="false"
+			arr_programme[title]+="<title lang=\"${EPG_LANG}\">${line:2}</title>"
+			;;
+		'S ')
+			prev_was_e="false"
+			arr_programme[sub-title]+="<sub-title lang=\"${EPG_LANG}\">${line:2}</sub-title>"
+			;;
+		'D ')
+			prev_was_e="false"
+			desc_input="${line}"
+			desc_input="${desc_input//'||/||'/'/'}"
+			desc_input="${desc_input//'|||'/'|'}"
+			desc_input="${desc_input//'||'/'|'}"
+			desc_input="${desc_input//'|'/$'\n'}"
+			desc_input="${desc_input:2}"
+			if [[ "${SPLIT_DESCRIPTION}" == "true" ]]; then
+				filter_description "${desc_input}"
+			elif [[ -n "${desc_input}" ]]; then
+				arr_programme[desc]+="<desc lang=\"${EPG_LANG}\">${NL}${desc_input}${NL}</desc>"
 			fi
-			printf -v epgTimeStart '%(%Y%m%d%H%M%S %z)T' "${epgEvent[2]}"
-			printf -v epgTimeStop '%(%Y%m%d%H%M%S %z)T' "$(("${epgEvent[2]}"+"${epgEvent[3]}"))"
-			arrProgramme[start]+='<programme start="'"$epgTimeStart"'" stop="'"$epgTimeStop"'" channel="'"$epgChannelID"'">'
-		;;
-		'T ' )		# Title
-			epgTitle=${arrayFile[index]:2}
-			arrProgramme[title]+='<title lang="'"$epgLang"'">'"$epgTitle"'</title>'
-		;;
-		'S ' )		# Short Text
-			epgShortText=${arrayFile[index]:2}
-			arrProgramme[sub-title]+='<sub-title lang="'"$epgLang"'">'"$epgShortText"'</sub-title>'
-		;;
-		'D ' )		# Description
-			descInput=${arrayFile[index]}
-			descInput=${descInput//'||/||'/'/'}
-			descInput=${descInput//'|||'/'|'}
-			descInput=${descInput//'||'/'|'}
-			descInput=${descInput//'|'/$'\n'}			# replace | or || (ect.) by one! line break
-			descInput=${descInput:2}
-			if [ "$splitDescription" == 'true' ]; then
-				_descriptionFilter "$descInput"
-			elif [ -n "$descInput" ]; then
-				arrProgramme[desc]+='<desc lang="'"$epgLang"'">\n'"$descInput"'\n</desc>'
-			fi
-		;;
-		'G ' )		# Genre
-			mapfile -t epgGenre <<<"${arrayFile[index]//' '/$'\n'}"
-			for gnr in "${epgGenre[@]:1}"; do
-				_getGenreAsString "$gnr"				# adds found string to 'arrProgramme[category] (xmltv formated)
+			;;
+		'G ')
+			prev_was_e="false"
+			IFS=' ' read -ra epg_genre <<< "${line}"
+			for gnr in "${epg_genre[@]:1}"; do
+				get_genre_as_string "${gnr}"
 			done
-		;;
-		'R ' )		# Parental Rating
-			epgRating=${arrayFile[index]:2}
-			arrProgramme[rating]+='<rating system="FSK"><value>'"$epgRating"'</value></rating>'
-		;;
-		'e' )		# END (combine programme)
-			if [ "$skipEvent" == "true" ]; then
-				skipEvent="false"
-				#continue
+			;;
+		'R ')
+			prev_was_e="false"
+			arr_programme[rating]+="<rating system=\"FSK\"><value>${line:2}</value></rating>"
+			;;
+		'e')
+			if [[ "${skip_event}" == "true" ]]; then
+				skip_event="false"
+			elif [[ "${prev_was_e}" == "true" ]]; then
+				if [[ "${LOG_VERBOSE}" == "true" ]]; then
+					log dbg "\tSKIPPED: Event '${pending_event_raw}' is empty!"
+				fi
 			else
-				arrProgramme[end]+='</programme>'
-				
-				for rrngmnt in "${prgrmmArrangement[@]}"; do
-					if [ -n "${arrProgramme[$rrngmnt]}"  ]; then
-						arrProgram+=( "${arrProgramme[$rrngmnt]}" )
+				arr_programme[end]+='</programme>'
+				for prog_key in "${PRGRMM_ARRANGEMENT[@]}"; do
+					if [[ -n "${arr_programme[${prog_key}]:-}" ]]; then
+						printf '%s\n' "${arr_programme[${prog_key}]}" >&3
 					fi
 				done
 			fi
-			# reset array
-			unset arrProgramme && declare -A arrProgramme
-		;;
+			prev_was_e="false"
+			arr_programme=()
+			;;
+		c*)
+			if [[ "${pending_channel_emitted}" == "false" ]]; then
+				if [[ "${LOG_VERBOSE}" == "true" ]]; then
+					log dbg \
+						">> SKIPPED: Channel '${epg_channel_id} ${pending_channel_name}' has no EPG!"
+				fi
+				pending_channel_emitted="true"
+			fi
+			skip_event="false"
+			prev_was_e="false"
+			arr_programme=()
+			;;
+		*)
+			prev_was_e="false"
+			;;
 	esac
-done
+done < <(text_to_html "${EPG_VDR}")
 
+exec 3>&-
 
-## Construct
-_log "Write file $epgXMLTV"
+log "Write file ${EPG_XMLTV}"
+tmp_xmltv="$(mktemp "${OUT_DIR}/.epg.xmltv.XXXXXX")"
 {
 	printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE tv SYSTEM "xmltv.dtd">\n'
 	printf '<tv generator-info-name="vdr_epg_data_to_xmltv" generator-info-url="https://github.com/lapicidae/vdr-server/">\n'
-	printf "%b\n" "${arrChannel[@]}"
-	printf "%b\n" "${arrProgram[@]}"
+	if (( ${#arr_channel[@]} > 0 )); then
+		printf '%s\n' "${arr_channel[@]}"
+	fi
+	cat "${tmp_prog}"
 	printf '</tv>\n'
-}  > "$TMPfile"
+} > "${tmp_xmltv}"
 
-sed -e 's/[^[:print:]\r\t]//g' "$TMPfile" > "$epgXMLTV"		# remove non-printable characters... again
+chmod 664 "${tmp_xmltv}"
+mv -f "${tmp_xmltv}" "${EPG_XMLTV}"
 
-if [ "$gZIP" = 'true' ]; then
-	_log "Write file $epgXMLTV.gz"
-	gzip -9fkq "$epgXMLTV"
+if [[ "${GZIP_OUTPUT}" == "true" ]]; then
+	log "Write file ${EPG_XMLTV}.gz"
+	gzip -9fkq "${EPG_XMLTV}"
 fi
 
+duration=$(( SECONDS - start_time ))
+log "$(TZ=UTC printf 'DONE! [%(%H:%M:%S)T]\n' "${duration}")"
 
-## CleanUp
-rm -f "$PIDfile" "$TMPfile"
 
-
-## Done
-end=$SECONDS
-duration=$(( end - start ))
-_log "$(TZ=UTC printf 'DONE! [%(%H:%M:%S)T]\n' $duration)"
+# vim: ts=4 sw=4 noet:
+# kate: space-indent off; indent-width 4; mixed-indent off;
