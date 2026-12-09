@@ -76,6 +76,21 @@ Directory: `build/base/etc/s6-overlay/` & `build/tmp/syslogd-log_run.patch`
 - **Pitfall (`syslogd-log` & `/vdr/log`):** Keep the `init-permissions` dependency in `build/base/etc/s6-overlay/s6-rc.d/syslogd-log/dependencies.d/init-permissions` so `sysllog` owns `/vdr/log` before `s6-log` starts.
 - **Pitfall (`s6-expr`):** Does not support POSIX `:` regex matching (`fatal: invalid expression`). Use `eltest`/`s6-grep` for matching, or coreutils `expr` when `:` is required.
 
+## Bash Script Style
+
+Reference template: `build/base/etc/s6-overlay/scripts/init-permissions_up`
+
+- Follow the **Google Shell Style Guide** **without `main()`**, with all comments and docblocks in English.
+- Structure scripts with 77-dash section banners (`# -----------------------------------------------------------------------------`): `Global Constants`, `Functions` (omit if none), and `Execution`.
+- Declare constants as `readonly` in `UPPER_SNAKE_CASE` at the top (`declare -rA` for readonly associative arrays).
+- Name functions in `lower_snake_case()` with `#######################################` docblocks (`Globals:`, `Arguments:`, `Outputs:`, `Returns:`), `local` variables, and proper exit codes (do not echo `'0'`/`'1'`).
+- Use `[[ ... ]]`, `"${var}"` quoting, and Bash arrays for command arguments instead of `eval` or unquoted strings.
+- Indent with tabs and end files with the standard modelines:
+  ```bash
+  # vim: ts=4 sw=4 noet:
+  # kate: space-indent off; indent-width 4; mixed-indent off;
+  ```
+
 ## Validation & Local Testing
 
 Run applicable checks before finishing:

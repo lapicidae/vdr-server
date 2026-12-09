@@ -1,30 +1,53 @@
 #!/command/with-contenv bash
 # shellcheck shell=bash
 
-channels_conf="/vdr/config/channels.conf"
-logo_dir="/vdr/channellogos"
-logo_ext_done="/.logo_ext_done"
-logo_picon_dir="$logo_dir/picons"
-logo_picon_done="/.logo_picon_done"
-logo_tar="/defaults/channellogos.tar.xz"
-repicon="$logo_dir/repicon"
+
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
+
+LOGO_COPY="${LOGO_COPY:-true}"
+START_WEBSERVER="${START_WEBSERVER:-false}"
+readonly LOGO_COPY START_WEBSERVER
+
+readonly CHANNELS_CONF="/vdr/config/channels.conf"
+readonly LOGO_DIR="/vdr/channellogos"
+readonly LOGO_EXT_DONE="/.logo_ext_done"
+readonly LOGO_PICON_DIR="${LOGO_DIR}/picons"
+readonly LOGO_PICON_DONE="/.logo_picon_done"
+readonly LOGO_TAR="/defaults/channellogos.tar.xz"
+readonly REPICON="${LOGO_DIR}/repicon"
+readonly PICON_BIN="/usr/local/bin/picon"
 
 
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
 
-if [ ! -e "$logo_ext_done" ] && [ "$LOGO_COPY" != "false" ] && [ -f "$logo_tar" ]; then
-	echo "Extract new channellogos: $logo_dir"
-	tar xf "$logo_tar" --owner=vdr --group=vdr --skip-old-files -C "$logo_dir" && \
-	touch "$logo_ext_done"
-fi
-
-
-if ([ ! -e "$logo_picon_done" ] && [ "${START_WEBSERVER:="false"}" = "true" ]) || [ -e "$repicon" ]; then
-	echo "Link picons to channellogos..."
-	picopts="-i $logo_dir -o $logo_picon_dir"
-	if [ -r "$channels_conf" ]; then
-		picopts+=" -c $channels_conf"
+# Extract bundled channellogos archive once unless disabled.
+if [[ ! -e "${LOGO_EXT_DONE}" && "${LOGO_COPY}" != "false" \
+	&& -f "${LOGO_TAR}" ]]; then
+	printf 'Extract new channellogos: %s\n' "${LOGO_DIR}"
+	if tar xf "${LOGO_TAR}" --owner=vdr --group=vdr --skip-old-files \
+		-C "${LOGO_DIR}"; then
+		touch "${LOGO_EXT_DONE}"
 	fi
-	eval /usr/local/bin/picon "$picopts" && \
-	touch "$logo_picon_done" && \
-	if [ -e "$repicon" ]; then rm -f "$repicon"; fi
 fi
+
+# Generate picon symlinks when webserver is enabled or repicon is requested.
+if [[ ( ! -e "${LOGO_PICON_DONE}" && "${START_WEBSERVER}" == "true" ) \
+	|| -e "${REPICON}" ]]; then
+	printf 'Link picons to channellogos...\n'
+	picon_opts=(-i "${LOGO_DIR}" -o "${LOGO_PICON_DIR}")
+	if [[ -r "${CHANNELS_CONF}" ]]; then
+		picon_opts+=(-c "${CHANNELS_CONF}")
+	fi
+	if "${PICON_BIN}" "${picon_opts[@]}"; then
+		touch "${LOGO_PICON_DONE}"
+		rm -f "${REPICON}"
+	fi
+fi
+
+
+# vim: ts=4 sw=4 noet:
+# kate: space-indent off; indent-width 4; mixed-indent off;

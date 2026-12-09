@@ -2,144 +2,213 @@
 # shellcheck shell=bash
 
 
-AUR="${AUR:-"true"}"
-UNINSTALL_PLUGINS="${UNINSTALL_PLUGINS:-"false"}"
-NO_INET="${NO_INET:-"false"}"
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
 
-if [ -z "$PLUGINS" ]; then
-	PLUGINS="epgsearch live streamdev-server vnsiserver"
-	printf 'Using default VDR-Plugins: %s\n' "$PLUGINS"
-fi
+AUR="${AUR:-true}"
+UNINSTALL_PLUGINS="${UNINSTALL_PLUGINS:-false}"
+NO_INET="${NO_INET:-false}"
+DISABLE_WEBINTERFACE="${DISABLE_WEBINTERFACE:-false}"
+readonly AUR UNINSTALL_PLUGINS NO_INET DISABLE_WEBINTERFACE
 
-if [ "$AUR" = 'false' ]; then
-	pac_man='pacman'
-	installer="$pac_man"
+readonly BUILD_USER="builduser"
+readonly DEFAULT_PLUGINS="epgsearch live streamdev-server vnsiserver"
+readonly USER_PLUGINS_CONF="/etc/conf.d/user_plugins.conf"
+readonly VDR_CONF_D="/etc/vdr/conf.d"
+
+if [[ "${AUR}" == "false" ]]; then
+	readonly PAC_MAN="pacman"
+	readonly -a INSTALLER=("${PAC_MAN}")
 else
-	bUser='builduser'
-	pac_man='paru'
-	installer="sudo -u ${bUser} ${pac_man} --nouseask --removemake --cleanafter"
+	readonly PAC_MAN="paru"
+	readonly -a INSTALLER=(
+		sudo -u "${BUILD_USER}" "${PAC_MAN}"
+		--nouseask --removemake --cleanafter
+	)
 fi
 
-# remove broken symlinks in conf.d so vdrctl does not treat them as enabled
-[ -d /etc/vdr/conf.d ] && find /etc/vdr/conf.d -xtype l -delete
 
-mapfile -t enabled_arr < <(vdrctl list --enabled)
-read -ra plug_arr <<<"${PLUGINS,,}"
+# -----------------------------------------------------------------------------
+# Functions
+# -----------------------------------------------------------------------------
 
+#######################################
+# Checks whether an exact string exists in an array.
+# Arguments:
+#   needle: Value to search for (string).
+#   ...: Array elements to search.
+# Returns:
+#   0 if found, 1 otherwise.
+#######################################
+array_contains() {
+	local needle="${1}"
+	shift
+	local item
 
-# plugins added by user
-uplug_conf='/etc/conf.d/user_plugins.conf'
-
-if [ -f "$uplug_conf" ]; then
-	while read -r uplug; do
-		if [[ "$uplug" =~ ^#.*$ ]]; then
-			continue
-		else
-			printf 'User VDR-Plugin "%s" was recognized...\n' "$uplug"
-			plug_arr+=("$uplug")
+	for item in "$@"; do
+		if [[ "${item}" == "${needle}" ]]; then
+			return 0
 		fi
-	done < "$uplug_conf"
+	done
+
+	return 1
+}
+
+#######################################
+# Checks whether a package is available in configured repositories or AUR.
+# Globals:
+#   PAC_MAN
+# Arguments:
+#   package: Package name (string).
+# Returns:
+#   0 if available, 1 otherwise.
+#######################################
+is_available() {
+	local package="${1}"
+
+	if "${PAC_MAN}" -Ssq "${package}" 2>/dev/null | grep -qxF "${package}"; then
+		return 0
+	fi
+
+	return 1
+}
+
+#######################################
+# Checks whether a package is currently installed.
+# Globals:
+#   PAC_MAN
+# Arguments:
+#   package: Package name (string).
+# Returns:
+#   0 if installed, 1 otherwise.
+#######################################
+is_installed() {
+	local package="${1}"
+
+	"${PAC_MAN}" -Qi "${package}" &>/dev/null
+}
+
+#######################################
+# Checks whether a VDR plugin is currently enabled via vdrctl.
+# Arguments:
+#   plugin: VDR plugin name (string).
+# Returns:
+#   0 if enabled, 1 otherwise.
+#######################################
+is_enabled() {
+	local plugin="${1}"
+
+	if vdrctl list --enabled | grep -qxF "${plugin}"; then
+		return 0
+	fi
+
+	return 1
+}
+
+
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
+
+# Fall back to default plugins if PLUGINS is empty or unset.
+if [[ -z "${PLUGINS:-}" ]]; then
+	PLUGINS="${DEFAULT_PLUGINS}"
+	printf 'Using default VDR-Plugins: %s\n' "${PLUGINS}"
 fi
 
+# Remove broken symlinks in conf.d so vdrctl does not treat them as enabled.
+if [[ -d "${VDR_CONF_D}" ]]; then
+	find "${VDR_CONF_D}" -xtype l -delete
+fi
 
-# live plugin handling
-if [[ ! "${plug_arr[*]}" =~ 'live' ]] && [ "$DISABLE_WEBINTERFACE" != 'true' ]; then
+mapfile -t enabled_plugins < <(vdrctl list --enabled)
+read -ra requested_plugins <<< "${PLUGINS,,}"
+
+# Append plugins configured in user_plugins.conf without duplicates.
+if [[ -f "${USER_PLUGINS_CONF}" ]]; then
+	while IFS= read -r user_plugin; do
+		if [[ -z "${user_plugin}" || "${user_plugin}" =~ ^# ]]; then
+			continue
+		fi
+		printf 'User VDR-Plugin "%s" was recognized...\n' "${user_plugin}"
+		if ! array_contains "${user_plugin}" "${requested_plugins[@]}"; then
+			requested_plugins+=("${user_plugin}")
+		fi
+	done < "${USER_PLUGINS_CONF}"
+fi
+
+# Keep or remove the live webinterface plugin based on DISABLE_WEBINTERFACE.
+if ! array_contains "live" "${requested_plugins[@]}" \
+	&& [[ "${DISABLE_WEBINTERFACE}" != "true" ]]; then
 	printf 'Keep live plugin enabled...\n'
-	plug_arr+=('live')
-elif [[ "${plug_arr[*]}" =~ "live" ]] && [ "$DISABLE_WEBINTERFACE" = 'true' ]; then
-	printf 'VDR-Plugin live is disabled via the environment variable "DISABLE_WEBINTERFACE=true"!\n'
-	# delete plugin live from array
-	for i in "${!plug_arr[@]}"; do
-		if [[ ${plug_arr[i]} = 'live' ]]; then
-			unset 'plug_arr[i]'
+	requested_plugins+=("live")
+elif array_contains "live" "${requested_plugins[@]}" \
+	&& [[ "${DISABLE_WEBINTERFACE}" == "true" ]]; then
+	printf '%s\n' \
+		'VDR-Plugin live is disabled via the environment variable "DISABLE_WEBINTERFACE=true"!'
+	for i in "${!requested_plugins[@]}"; do
+		if [[ "${requested_plugins[i]}" == "live" ]]; then
+			unset 'requested_plugins[i]'
 		fi
 	done
 fi
 
-
-_isAvailable() {
-	local plugin=$1;
-	if $pac_man -Ssq "$plugin" 2> /dev/null | grep -q "^$plugin$"; then
-		printf '0'	# Success
-	else
-		printf '1'	# Error
-	fi
-}
-
-_isInstalled() {
-	local package=$1
-	$pac_man -Qi "$package" &> /dev/null
-	printf '%s' $?
-}
-
-_isEnabled() {
-	local plugin=$1;
-	if vdrctl list --enabled | grep -q "^$plugin$"; then
-		printf '0'	# Success
-	else
-		printf '1'	# Error
-	fi
-}
-
-
-for en_plug in  "${enabled_arr[@]}"; do
-	# Plugin not in array but enabled
-	if [[ ! "${plug_arr[*]}" =~ $en_plug ]]; then
-		vdrctl disable "$en_plug" && \
-		  printf 'Plugin %s disabled.\n' "$en_plug"
-		if [ "$UNINSTALL_PLUGINS" = 'true' ]; then
-			printf 'VDR-Plugin %s not uninstalled!\n' "$en_plug"
+# Disable enabled plugins that are no longer requested.
+for enabled_plugin in "${enabled_plugins[@]}"; do
+	if ! array_contains "${enabled_plugin}" "${requested_plugins[@]}"; then
+		if vdrctl disable "${enabled_plugin}"; then
+			printf 'Plugin %s disabled.\n' "${enabled_plugin}"
+		fi
+		if [[ "${UNINSTALL_PLUGINS}" == "true" ]]; then
+			printf 'VDR-Plugin %s not uninstalled!\n' "${enabled_plugin}"
 			printf 'Uninstalling VDR-Plugins is currently not supported...\n'
 		fi
 	fi
 done
 
+# Install (if missing) and enable requested plugins.
+for plugin in "${requested_plugins[@]}"; do
+	package_name="vdr-${plugin}"
 
-for plug in  "${plug_arr[@]}"; do
-	pacname="vdr-$plug"
-
-	# Plugin installed
-	if [ "$(_isInstalled "$pacname")" = '0' ]; then
-		plg_inst='true'
+	if is_installed "${package_name}"; then
+		plugin_installed="true"
 	else
-		plg_inst='false'
-		printf 'VDR-Plugin %s is not installed.\n' "$plug"
+		plugin_installed="false"
+		printf 'VDR-Plugin %s is not installed.\n' "${plugin}"
 	fi
 
-	# Plugin enabled
-	if [ "$(_isEnabled "$plug")" = '0' ]; then
-		plg_enabled='true'
+	if is_enabled "${plugin}"; then
+		plugin_enabled="true"
 	else
-		plg_enabled='false'
-		printf 'VDR-Plugin %s is not enabled.\n' "$plug"
+		plugin_enabled="false"
+		printf 'VDR-Plugin %s is not enabled.\n' "${plugin}"
 	fi
 
-	# No Internet Connection
-	if [ "$NO_INET" != 'true' ]; then
-		# Plugin available
-		if [ "$(_isAvailable "$pacname")" = '0' ]; then
-			plg_avail='true'
+	# Query and install from repository only if not already installed.
+	if [[ "${plugin_installed}" != "true" && "${NO_INET}" != "true" ]]; then
+		if is_available "${package_name}"; then
+			# Use --overwrite because busybox may own files in /usr/bin.
+			if "${INSTALLER[@]}" -S --overwrite '/usr/bin/*' \
+				--noprogressbar --noconfirm "${package_name}"; then
+				plugin_installed="true"
+			fi
 		else
-			plg_avail='false'
-			printf 'VDR-Plugin %s is not available in repository!\n' "$plug"
-		fi
-
-		# Plugin not installed but available
-		if [ $plg_inst != 'true' ] && [ $plg_avail = 'true' ]; then
-			# use "overwrite" because of busybox
-			$installer -S --overwrite '/usr/bin/*' --noprogressbar --noconfirm "$pacname" && \
-			 plg_inst='true'		# mark as installed if successful
+			printf 'VDR-Plugin %s is not available in repository!\n' "${plugin}"
 		fi
 	fi
 
-	# Plugin (not) installed and dis/enabled
-	if [ $plg_inst = 'true' ] && [ "$plg_enabled" = 'false' ]; then
-		vdrctl enable "$plug" && \
-		printf 'VDR-Plugin %s enabled.\n' "$plug"
-	elif [ $plg_inst = 'false' ] && [ "$plg_enabled" = 'true' ]; then
-		vdrctl disable "$plug" && \
-		printf 'VDR-Plugin %s disabled.\n' "$plug"
+	if [[ "${plugin_installed}" == "true" && "${plugin_enabled}" == "false" ]]; then
+		if vdrctl enable "${plugin}"; then
+			printf 'VDR-Plugin %s enabled.\n' "${plugin}"
+		fi
+	elif [[ "${plugin_installed}" == "false" && "${plugin_enabled}" == "true" ]]; then
+		if vdrctl disable "${plugin}"; then
+			printf 'VDR-Plugin %s disabled.\n' "${plugin}"
+		fi
 	fi
-
-	unset plg_avail plg_enabled plg_inst
 done
+
+
+# vim: ts=4 sw=4 noet:
+# kate: space-indent off; indent-width 4; mixed-indent off;

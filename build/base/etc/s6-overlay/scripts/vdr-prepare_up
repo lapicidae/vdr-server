@@ -1,30 +1,38 @@
 #!/command/with-contenv bash
 # shellcheck shell=bash
-#
-# Script to configure and maintain VDR system directories, plugins and email config.
 
 
-# Constants
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
+
+PROTECT_CAMDATA="${PROTECT_CAMDATA:-false}"
+readonly PROTECT_CAMDATA
+
 readonly MAIN_DIR="/vdr"
 readonly SYS_DIR="${MAIN_DIR}/system"	# '/etc/vdr' equivalent
 readonly PLUGIN_CONFIG_BASE="${MAIN_DIR}/config/plugins"
+readonly MSMTP_CONF="/etc/msmtprc"
+readonly CAM_DATA="/var/cache/vdr/cam.data"
+readonly CIPLUS_CACHE_DIR="/vdr/cache/plugins/ciplus"
+readonly EPGSEARCH_TEMPL_URL="https://raw.githubusercontent.com/vdr-projects/vdr-plugin-epgsearch/master/conf/epgsearchconflmail.templ"
 
+
+# -----------------------------------------------------------------------------
+# Functions
+# -----------------------------------------------------------------------------
 
 #######################################
-# Checks if a VDR plugin is currently enabled using vdrctl.
-#
+# Checks whether a VDR plugin is currently enabled via vdrctl.
 # Arguments:
-#   Plugin_name: The name of the plugin to check (string).
+#   plugin: The name of the plugin to check (string).
 # Returns:
-#   0 if the plugin is enabled.
-#   1 if the plugin is disabled or not found.
+#   0 if the plugin is enabled, 1 otherwise.
 #######################################
 is_plugin_enabled() {
 	local plugin="${1}"
 
-	# Perform a silent search (-q) to set the exit code without stdout.
-	# We use ^ and $ to ensure an exact match of the plugin name.
-	if vdrctl list --enabled | grep -q "^${plugin}$"; then
+	if vdrctl list --enabled | grep -qxF "${plugin}"; then
 		return 0
 	fi
 
@@ -32,54 +40,49 @@ is_plugin_enabled() {
 }
 
 
-# system
-if [[ -d "${SYS_DIR}" ]]; then
-	# Delete orphaned vdr plugin links.
-	find "${SYS_DIR}/conf.d" -xtype l -delete
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
 
-	# eMail config (msmtp)
-	msmtp_conf="/etc/msmtprc"
+# Maintain system directory links and eMail configuration.
+if [[ -d "${SYS_DIR}" ]]; then
+	if [[ -d "${SYS_DIR}/conf.d" ]]; then
+		find "${SYS_DIR}/conf.d" -xtype l -delete
+	fi
+
 	msmtp_conf_new="${SYS_DIR}/eMail.conf"
 	if [[ -f "${msmtp_conf_new}" ]]; then
-		# Only if files are not the same
-		if ! cmp --silent "${msmtp_conf}" "${msmtp_conf_new}"; then
-			echo "Copying new eMail config..."
-			cp -f "${msmtp_conf_new}" "${msmtp_conf}"
-			chown root:mail "${msmtp_conf}"
-			chmod 640 "${msmtp_conf}"
+		if ! cmp --silent "${MSMTP_CONF}" "${msmtp_conf_new}"; then
+			printf 'Copying new eMail config...\n'
+			cp -f "${msmtp_conf_new}" "${MSMTP_CONF}"
+			chown root:mail "${MSMTP_CONF}"
+			chmod 640 "${MSMTP_CONF}"
 		fi
 	fi
 fi
 
-
-# protect cam.data
-cam_data="/var/cache/vdr/cam.data"
-if [[ -f "${cam_data}" ]]; then
-	if [[ "${PROTECT_CAMDATA:-false}" == "true" ]]; then
-		chmod 0444 "${cam_data}"
+# Adjust cam.data permissions according to PROTECT_CAMDATA.
+if [[ -f "${CAM_DATA}" ]]; then
+	if [[ "${PROTECT_CAMDATA}" == "true" ]]; then
+		chmod 0444 "${CAM_DATA}"
 	else
-		chmod 0664 "${cam_data}"
+		chmod 0664 "${CAM_DATA}"
 	fi
 fi
 
-
-
-## VDR Plugins ##
-
-# epgsearch
+# epgsearch: replace untouched default mail template with an i18n symlink.
 if is_plugin_enabled "epgsearch"; then
 	epgsrch_dir="${PLUGIN_CONFIG_BASE}/epgsearch"
-	#loc=$(echo "${LANG}" | cut -d "." -f 1)
 	confl_templ="${epgsrch_dir}/epgsearchconflmail.templ"
-	#confl_templ_loc="${epgsrch_dir}/epgsearchconflmail-${loc}.templ"
-	#upd_templ="${epgsrch_dir}/epgsearchupdmail.templ"
 
-	[[ -d "${epgsrch_dir}" ]] || mkdir -p "${epgsrch_dir}"
+	if [[ ! -d "${epgsrch_dir}" ]]; then
+		mkdir -p "${epgsrch_dir}"
+	fi
 
 	if [[ -f "${confl_templ}" && ! -L "${confl_templ}" ]]; then
 		tmp_templ="/tmp/epgsearchconflmail.templ"
-		templ_url='https://raw.githubusercontent.com/vdr-projects/vdr-plugin-epgsearch/master/conf/epgsearchconflmail.templ'
-		if curl -s --connect-timeout 5 --max-time 10 --retry 3 -o "${tmp_templ}" "${templ_url}"; then
+		if curl -s --connect-timeout 5 --max-time 10 --retry 3 \
+			-o "${tmp_templ}" "${EPGSEARCH_TEMPL_URL}"; then
 			if cmp -s "${confl_templ}" "${tmp_templ}"; then
 				mkdir -p "${epgsrch_dir}/i18n"
 				confl_templ_us="i18n/epgsearchconflmail-en_US.templ"
@@ -88,12 +91,12 @@ if is_plugin_enabled "epgsearch"; then
 			fi
 			rm -f "${tmp_templ}"
 		else
-			echo "Warning: Failed to download epgsearch template." >&2
+			printf 'Warning: Failed to download epgsearch template.\n' >&2
 		fi
 	fi
 fi
 
-# streamdev
+# streamdev-server: ensure externremux.sh is executable.
 if is_plugin_enabled "streamdev-server"; then
 	strmdv_dir="${PLUGIN_CONFIG_BASE}/streamdev-server"
 	if [[ -f "${strmdv_dir}/externremux.sh" ]]; then
@@ -101,29 +104,36 @@ if is_plugin_enabled "streamdev-server"; then
 	fi
 fi
 
-# vdrmanager
+# vdrmanager: generate self-signed certificate if missing.
 if is_plugin_enabled "vdrmanager"; then
 	vdrmngr_dir="${PLUGIN_CONFIG_BASE}/vdrmanager"
-	[[ -d "${vdrmngr_dir}" ]] || mkdir -p "${vdrmngr_dir}"
+	if [[ ! -d "${vdrmngr_dir}" ]]; then
+		mkdir -p "${vdrmngr_dir}"
+	fi
 	if [[ ! -e "${vdrmngr_dir}/vdrmanager.pem" ]]; then
-		# Generating certificate, ensuring it fails gracefully if openssl is missing
-		if openssl req -newkey rsa:2048 -new -nodes -x509 -days 7300 -keyout "${vdrmngr_dir}/vdrmanager.key" -out "${vdrmngr_dir}/vdrmanager.pem" -batch 2>/dev/null; then
+		if openssl req -newkey rsa:2048 -new -nodes -x509 -days 7300 \
+			-keyout "${vdrmngr_dir}/vdrmanager.key" \
+			-out "${vdrmngr_dir}/vdrmanager.pem" -batch 2>/dev/null; then
 			rm -f "${vdrmngr_dir}/"{vdrmanager.crt,vdrmanager.key}
 		else
-			echo "Error: Failed to generate SSL certificate for vdrmanager." >&2
+			printf 'Error: Failed to generate SSL certificate for vdrmanager.\n' >&2
 		fi
 	fi
 fi
 
-# live
+# live: ensure group-readable certificate files.
 live_dir="${PLUGIN_CONFIG_BASE}/live"
-[[ -f "${live_dir}/live.pem" ]] && chmod ug+r "${live_dir}/live.pem"
-[[ -f "${live_dir}/live-key.pem" ]] && chmod ug+r "${live_dir}/live-key.pem"
+if [[ -f "${live_dir}/live.pem" ]]; then
+	chmod ug+r "${live_dir}/live.pem"
+fi
+if [[ -f "${live_dir}/live-key.pem" ]]; then
+	chmod ug+r "${live_dir}/live-key.pem"
+fi
 
-# ciplus
-cipls_dir="/vdr/cache/plugins/ciplus"
-if [[ -d "${cipls_dir}" ]]; then
-	find "${cipls_dir}" -maxdepth 1 -name "*.auth" -exec chmod ug+rw {} + 2>/dev/null || true
+# ciplus: ensure group-writable auth files in cache directory.
+if [[ -d "${CIPLUS_CACHE_DIR}" ]]; then
+	find "${CIPLUS_CACHE_DIR}" -maxdepth 1 -name "*.auth" \
+		-exec chmod ug+rw {} + 2>/dev/null || true
 fi
 
 

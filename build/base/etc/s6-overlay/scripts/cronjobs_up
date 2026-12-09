@@ -2,58 +2,94 @@
 # shellcheck shell=bash
 
 
-_chngCron() {		# change time of cronjob
-	if [ -n "$1" ]; then
-		local command=$1
-		local user=${3:-"vdr"}
-		local group=${4:-"$user"}
-		local tmpCron
-		
-		tmpCron=$(mktemp --suffix=".crontab")
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
 
-		busybox crontab -u "$user" -l > "$tmpCron"
-		mapfile -d ' ' -t ctab_old < <(grep "$command" "$tmpCron" | tr -d '\n')
+START_CROND="${START_CROND:-true}"
+START_NALUDUMP="${START_NALUDUMP:-false}"
+START_XMLTV="${START_XMLTV:-false}"
+readonly START_CROND START_NALUDUMP START_XMLTV
 
-		if [[ "${ctab_old[0]}" = '@'* ]]; then
-			ctab_time="${ctab_old[0]}"
-			ctab_command="${ctab_old[*]:1}"
-		else
-			ctab_time="${ctab_old[*]:0:5}"
-			ctab_command="${ctab_old[*]:5}"
-		fi
+readonly DEFAULT_CRON_USER="vdr"
 
-		if [ -z "$ctab_command" ] || [ -z "$ctab_time" ]; then
-			return 0
-		fi
 
-		local time="${2:-"$ctab_time"}"	# use $ctab_time if $2 is empty
+# -----------------------------------------------------------------------------
+# Functions
+# -----------------------------------------------------------------------------
 
-		if [ "$time" != "$ctab_time" ]; then
-			printf '%s crontab: set start to %s\n' "$command" "$time"
-			sed -i "/$command/d" "$tmpCron"
-			echo "$time $ctab_command" >> "$tmpCron"
-			chown "$user":"$group" "$tmpCron"
-			busybox crontab -u "$user" "$tmpCron"
-		#else
-		#	printf '%s crontab: desired (%s) and current (%s) start time are identical\n' "$command" "$time" "$ctab_time"
-		fi
+#######################################
+# Updates the schedule of an existing crontab entry if it changed.
+# Globals:
+#   DEFAULT_CRON_USER
+# Arguments:
+#   command: Substring matching the cron command to update (string).
+#   schedule: New cron schedule expression (string).
+#   user: Crontab owner user (string, optional, defaults to DEFAULT_CRON_USER).
+#   group: Temporary crontab file group (string, optional, defaults to user).
+# Returns:
+#   0 on success or when skipped, non-zero on failure.
+#######################################
+change_cron() {
+	local command="${1}"
+	local schedule="${2:-}"
+	local user="${3:-${DEFAULT_CRON_USER}}"
+	local group="${4:-${user}}"
 
-		rm -f "$tmpCron"
+	if [[ -z "${command}" ]]; then
+		return 0
 	fi
+
+	local tmp_cron ctab_time ctab_command target_time
+	local -a ctab_old=()
+
+	tmp_cron="$(mktemp --suffix='.crontab')"
+	busybox crontab -u "${user}" -l > "${tmp_cron}"
+	mapfile -d ' ' -t ctab_old < <(grep -F "${command}" "${tmp_cron}" | tr -d '\n')
+
+	if [[ "${ctab_old[0]:-}" == @* ]]; then
+		ctab_time="${ctab_old[0]}"
+		ctab_command="${ctab_old[*]:1}"
+	else
+		ctab_time="${ctab_old[*]:0:5}"
+		ctab_command="${ctab_old[*]:5}"
+	fi
+
+	if [[ -z "${ctab_command}" || -z "${ctab_time}" ]]; then
+		rm -f "${tmp_cron}"
+		return 0
+	fi
+
+	target_time="${schedule:-${ctab_time}}"
+
+	if [[ "${target_time}" != "${ctab_time}" ]]; then
+		printf '%s crontab: set start to %s\n' "${command}" "${target_time}"
+		sed -i "/${command}/d" "${tmp_cron}"
+		printf '%s %s\n' "${target_time}" "${ctab_command}" >> "${tmp_cron}"
+		chown "${user}:${group}" "${tmp_cron}"
+		busybox crontab -u "${user}" "${tmp_cron}"
+	fi
+
+	rm -f "${tmp_cron}"
 }
 
 
-# cronjobs
-if [ "${START_CROND:='true'}" != "false" ]; then
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
 
-	# naludump
-	if [ "${START_NALUDUMP:="false"}" != "false" ] && [ -n "$START_NALUDUMP_AT" ]; then
-		_chngCron 'naludump' "$START_NALUDUMP_AT"
+if [[ "${START_CROND}" != "false" ]]; then
+	# Update naludump cron schedule if enabled.
+	if [[ "${START_NALUDUMP}" != "false" && -n "${START_NALUDUMP_AT:-}" ]]; then
+		change_cron "naludump" "${START_NALUDUMP_AT}"
 	fi
 
-	# xmltv
-	if [ "${START_XMLTV:="false"}" != "false" ] && [ -n "$START_XMLTV_AT" ]; then
-		_chngCron 'xmltv' "$START_XMLTV_AT"
+	# Update xmltv cron schedule if enabled.
+	if [[ "${START_XMLTV}" != "false" && -n "${START_XMLTV_AT:-}" ]]; then
+		change_cron "xmltv" "${START_XMLTV_AT}"
 	fi
-
 fi
+
+
+# vim: ts=4 sw=4 noet:
+# kate: space-indent off; indent-width 4; mixed-indent off;
