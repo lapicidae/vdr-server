@@ -1,21 +1,43 @@
 <!DOCTYPE html>
-<html class="no-js">
-<head>
-	<meta charset="utf-8">
-	<title>403 - Forbidden</title>
-	<link rel="icon" type="image/svg+xml" href="../favicon.svg" sizes="any">
-	<meta name="viewport" content="width=device-width, initial-scale=1.0">
-	<meta name="author" content="JoashPereira, Gemini AI">
-	<meta name="license" content="CC BY 4.0">
-	<link rel="license" href="https://creativecommons.org/licenses/by/4.0/">
-	<link rel="stylesheet" href="../css/error.css">
-</head>
-
-<body>
-	<div id="container">
-		<div class="error-code" data-text="403">403</div>
-		<span class="info">Forbidden</span>
-		<a href="/" class="back-link">Back to Home</a>
-	</div>
-</body>
+<html>
+	<head>
+		<title>403 - Forbidden | vdr-server @ docker</title>
+		<meta charset="UTF-8">
+		<meta name="viewport" content="width=device-width, initial-scale=1">
+		<meta name="color-scheme" content="light dark">
+		<meta name="darkreader-lock">
+		<meta name="author" content="JoashPereira, Gemini AI">
+		<meta name="license" content="CC BY 4.0">
+		<link rel="license" href="https://creativecommons.org/licenses/by/4.0/">
+		<link rel="icon" type="image/svg+xml" href="/img/favicon.svg" sizes="any">
+		<link rel="shortcut icon" href="/favicon.ico" />
+		<link rel="apple-touch-icon" sizes="180x180" href="/img/apple-touch-icon.png">
+		<link rel="manifest" href="/site.webmanifest">
+		<link id="theme-light" rel="stylesheet" href="/css/uikit.min.css" onerror="this.onerror=null;this.href='https://cdn.jsdelivr.net/npm/uikit@latest/dist/css/uikit.min.css';">
+		<link id="theme-dark" rel="stylesheet" href="/css/uikit.elements.css">
+		<link rel="stylesheet" href="/css/error.css">
+		<script src="/js/vendor-loader.js"></script>
+	</head>
+	<body class="uk-background-default">
+		<!-- Navigation & Off-Canvas -->
+		<header id="navigation-include" class="uk-position-top uk-height-max-small"></header>
+		<div class="uk-flex uk-flex-center uk-flex-middle" uk-height-placeholder="#navigation-include">
+			<div id="placeholder-spinner" uk-spinner="ratio: 1.5"></div>
+		</div>
+		<!-- Content -->
+		<main class="uk-section uk-flex uk-flex-middle" data-uk-height-viewport="expand: true">
+			<div class="uk-container uk-container-small uk-width-1-1">
+				<div class="uk-card uk-card-secondary uk-card-body uk-box-shadow-medium uk-border-rounded error-screen uk-flex uk-flex-column uk-flex-center uk-flex-middle">
+					<div class="error-code" data-text="403">403</div>
+					<span class="info">Forbidden</span>
+					<a href="/" class="back-link">Back to Home</a>
+				</div>
+			</div>
+		</main>
+		<!-- Footer -->
+		<footer id="footer-include"></footer>
+	</body>
 </html>
+
+<!-- vim: ts=4 sw=4 noet: -->
+<!-- kate: space-indent off; indent-width 4; mixed-indent off; -->
