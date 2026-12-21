@@ -19,6 +19,7 @@ $RECYCLE.BIN/
 
 # Visual Studio Code workspace
 *.code-workspace
+.vscode/
 
 # =========================
 # Operating System Files
