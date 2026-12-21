@@ -2,133 +2,138 @@
 #
 # Real-time FFmpeg remux/transcode helper for VDR streamdev-server.
 #
-# This script is called by the VDR streamdev-server plugin to remux or 
-# transcode live TV streams on the fly. It supports smart codec detection, 
-# scaling, deinterlacing, and hardware acceleration (VAAPI, NVENC, QSV).
+# Called by VDR streamdev-server to remux or transcode live TV streams on the
+# fly. Supports smart codec detection, scaling, deinterlacing, and hardware
+# acceleration (VAAPI, NVENC, QSV).
 #
 # Installation:
 #   Install as VDRCONFDIR/plugins/streamdev-server/externremux.sh
 #
 # Usage:
 #   http://<server>:<port>/ext;<quality>[;<param>=<value>...]
-#   Example: http://vdr.server:3000/ext;h264smart;HWACCEL=vaapi;DEINTERLACE=true/
+#   Example:
+#     http://vdr:3000/ext;h264smart;HWACCEL=vaapi;DEINTERLACE=true/
 #
 # Supported URL Parameters:
 #   QUALITY         Preset profile (e.g., h264smart, 1080p, lte).
 #   PROG            Remuxer program ('ffmpeg' or 'cat').
 #   VC / AC         Video/Audio codec overrides.
 #   VBR / ABR       Video/Audio bitrate in kbps.
-#   WIDTH / HEIGHT  Target resolution (Height='' preserves aspect ratio).
+#   WIDTH / HEIGHT  Target resolution (empty keeps aspect ratio).
 #   HWACCEL         Hardware acceleration ('none', 'vaapi', 'nvenc', 'qsv').
 #   DEINTERLACE     Enable deinterlacing ('true' or 'false').
 #   DEBUG           Debug level (0-3).
 #
-# How to test manually (Terminal):
+# Manual terminal test:
 #   h264 input:
-#     REMUX_VTYPE=27 REMUX_PARAM_DEBUG=2 ./externremux.sh < /path/to/test_video.ts > /dev/null
+#     REMUX_VTYPE=27 REMUX_PARAM_DEBUG=2 ./externremux.sh < '/path/to/test_video.ts' > /dev/null
 #   hevc input:
-#     REMUX_VTYPE=36 REMUX_PARAM_DEBUG=2 ./externremux.sh < /path/to/test_video.ts > /dev/null
+#     REMUX_VTYPE=36 REMUX_PARAM_DEBUG=2 ./externremux.sh < '/path/to/test_video.ts' > /dev/null
 #
 # Dependencies: ffmpeg, mktemp, mkfifo, fuser (psmisc), logger
-#
 
 set -o pipefail
 
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
 
-###############################################################################
-# Configuration
-###############################################################################
-
-# --- General Configuration ---
-# Options: 1080p, 720p, 540p, copy, h264smart, hevcsmart, 5g, lte, mobilesafe
+# --- General Defaults (overridable via URL parameters) ---
+# Options: 1080p, 720p, 540p, copy, live, web, h264smart, hevcsmart, 5g, lte,
+# mobilesafe (plus legacy dsl*/wlan*/lan10)
 QUALITY='h264smart'
 # Hardware acceleration: none, vaapi, nvenc, qsv (qsv is currently untested)
 HWACCEL='none'
-# Automatic deinterlacing via hardware filters if frames are marked as interlaced.
-DEINTERLACE=false
-# Program used for logging (disabled if empty).
-LOGGER='logger'
-# Default remux program (cat, ffmpeg).
+# Automatic deinterlacing when frames are marked as interlaced (true/false)
+DEINTERLACE='false'
+# Default remux program (cat, ffmpeg)
 PROG='ffmpeg'
-# Use mono if audio bitrate (ABR) is lower than this value.
-ABR_MONO=64
-# Debug level: 0=off, 1=basic, 2=verbose, 3=ffmpeg debug.
+# Debug level: 0=off, 1=basic, 2=verbose, 3=ffmpeg debug
 DEBUG=0
 
+# --- Immutable Defaults ---
+# Program used for syslog logging (disabled if empty)
+readonly LOGGER='logger'
+# Use mono if audio bitrate (ABR) is lower than this value (kbps)
+readonly ABR_MONO=64
+
 # --- FFmpeg Configuration ---
-FFMPEG='ffmpeg'
+readonly FFMPEG='ffmpeg'
 # Default codecs
-FFMPEG_VC='libx264'
-FFMPEG_AC='aac'
+readonly FFMPEG_VC='libx264'
+readonly FFMPEG_AC='aac'
 # Preset for x264 (ultrafast, superfast, veryfast, faster, fast, medium, slow)
-FFMPEG_PRESET='ultrafast'
-# Video quality (CRF): 0–51; lower is better (default: 23)
-FFMPEG_CRF=23
-# Fix GOP for faster seeking and stream stability
-FFMPEG_GOP=25
-# How many microseconds are analyzed to probe the input
-FFMPEG_ANALYZEDURATION='1.2M'
-# The size of the data to analyze to get stream information in bytes
-FFMPEG_PROBESIZE='2.5M'
-# Maximum number of queued packets
-FFMPEG_THREAD_QUEUE_SIZE='65536'
-# Default Log level (recommended: fatal; default: error)
-FFMPEG_LOGLEVEL='fatal'
-
-# --- Advanced CRF Configuration ---
+readonly FFMPEG_PRESET='ultrafast'
+# Video quality (CRF/CQ): 0-51; lower is better (default: 23)
+readonly FFMPEG_CRF=23
+# Fixed GOP length for faster seeking and stream stability
+readonly FFMPEG_GOP=25
+# Microseconds analyzed to probe the input stream
+readonly FFMPEG_ANALYZEDURATION='1.2M'
+# Bytes analyzed to gather stream information
+readonly FFMPEG_PROBESIZE='2.5M'
+# Default FFmpeg log level (recommended: fatal; fallback: error)
+readonly FFMPEG_LOGLEVEL='fatal'
 # Max bitrate to prevent network congestion (default: 8000k)
-# FFMPEG_MAX_BITRATE="8000k"
+readonly FFMPEG_MAX_BITRATE='8000k'
 # VBV buffer size; usually 2x max bitrate for stability (default: 16000k)
-# FFMPEG_BUF_SIZE="16000k"
+readonly FFMPEG_BUF_SIZE='16000k'
 
-# --- Advanced Deinterlace Configuration ---
-# Software (CPU) filter
-# FFMPEG_DI_SW="bwdif=mode=0:deint=1"
-# NVIDIA (CUDA) filter
-# FFMPEG_DI_NV="yadif_cuda=mode=0:deint=1"
-# VA-API (Intel/AMD) filter
-# FFMPEG_DI_VA="deinterlace_vaapi"
-# QSV (Intel) filter
-# FFMPEG_DI_QS="deinterlace=2"
+# --- Deinterlace Filter Overrides ---
+# Leave empty to use built-in per-backend defaults; override via URL params
+# Software (CPU) filter (default: yadif=0:-1:1; e.g. bwdif=mode=0:deint=1)
+FFMPEG_DI_SW=''
+# NVIDIA (CUDA) filter (default: bwdif_cuda=mode=0:deint=1;
+# e.g. yadif_cuda=mode=0:deint=1)
+FFMPEG_DI_NV=''
+# VA-API (Intel/AMD) filter (default: deinterlace_vaapi)
+FFMPEG_DI_VA=''
+# QSV (Intel) filter (default: deinterlace=1; e.g. deinterlace=2)
+FFMPEG_DI_QS=''
 
-# --- Internals ---
-# used by cleanup
+# --- Internals & Runtime State ---
+# Brief wait during cleanup to let child processes release the FIFO
 readonly CLEANUP_SLEEP_SECONDS=0.5
-# Generated at runtime to avoid collisions.
+# Generated at runtime via mktemp to avoid collisions
 FIFO=''
-# HTTP response headers (used by start_reply) - Global by design.
-HEADER=()
+# PID of the running FFmpeg background process (empty for remux_cat)
+FFMPEG_PID=''
+CONTENT_TYPE='video/mp2t'
+VC=''
+AC=''
+VBR=''
+ABR=''
+WIDTH=''
+HEIGHT=''
 
-
-###############################################################################
-# Utility Functions
-###############################################################################
+# -----------------------------------------------------------------------------
+# Functions
+# -----------------------------------------------------------------------------
 
 #######################################
-# Central logging function
+# Write a formatted log message to stderr.
 # Globals:
 #   DEBUG
 # Arguments:
-#   Type (INFO, WARNING, ERROR, DEBUG1, DEBUG2, DEBUG3)
-#   Message
+#   1: Log type (INFO, WARNING, ERROR, DEBUG1, DEBUG2, DEBUG3)
+#   2+: Message text
+# Outputs:
+#   Writes formatted log line to stderr.
+# Returns:
+#   0 always
 #######################################
 log() {
 	local -u type="$1"
 	shift
 	local msg="$*"
+	local lvl
 
 	case "${type}" in
-		INFO)
-			printf 'INFO: %s\n' "${msg}" >&2
-			;;
-		WARNING)
-			printf 'WARNING: %s\n' "${msg}" >&2
-			;;
-		ERROR)
-			printf 'ERROR: %s\n' "${msg}" >&2
+		INFO|WARNING|ERROR)
+			printf '%s: %s\n' "${type}" "${msg}" >&2
 			;;
 		DEBUG[1-3])
-			local lvl="${type#DEBUG}"
+			lvl="${type#DEBUG}"
 			if (( DEBUG >= lvl )); then
 				printf 'DEBUG[%s]: %s\n' "${lvl}" "${msg}" >&2
 			fi
@@ -138,18 +143,21 @@ log() {
 			;;
 	esac
 }
-export -f log
 
 #######################################
-# Print error message and exit
+# Log an error message, send plain HTTP response if needed, and exit.
 # Globals:
 #   SERVER_PROTOCOL
 # Arguments:
-#   Error message
+#   1+: Error message text
+# Outputs:
+#   Writes HTTP error body to stdout (when HTTP) and error line to stderr.
+# Returns:
+#   Exits with status 1.
 #######################################
 error() {
 	local msg="$*"
-	if [[ "${SERVER_PROTOCOL}" == "HTTP" ]]; then
+	if [[ "${SERVER_PROTOCOL:-}" == 'HTTP' ]]; then
 		printf 'Content-type: text/plain\r\n\r\n%s\n' "${msg}"
 	fi
 	log ERROR "${msg}"
@@ -157,135 +165,146 @@ error() {
 }
 
 #######################################
-# Cleanup background jobs and FIFO
-# Prevents zombie processes by explicitly killing all children of this shell
+# Clean up background jobs and temporary FIFO to avoid zombie processes.
 # Globals:
+#   CLEANUP_SLEEP_SECONDS
 #   FIFO
+# Arguments:
+#   None
+# Outputs:
+#   Writes debug message to stderr when DEBUG >= 1.
+# Returns:
+#   0 always
 #######################################
 cleanup() {
-	# Disable trap to avoid recursion during cleanup
+	local -a job_pids=()
+
 	trap '' EXIT HUP INT TERM ABRT PIPE
+	log DEBUG1 'Cleaning up processes and temporary files...'
 
-	log DEBUG1 "Cleaning up processes and temporary files..."
-
-	# Collect PIDs of all background jobs
-	local -a job_pids
-  	mapfile -t job_pids < <(jobs -pr)
-
+	mapfile -t job_pids < <(jobs -pr)
 	if (( ${#job_pids[@]} > 0 )); then
-		# Send termination signal to all background jobs
-		kill -TERM "${job_pids[@]}" 2>/dev/null
-		
-		# CRITICAL: Wait for processes to exit to prevent zombies (defunct)
-		# Use a short timeout/check to ensure we don't hang if a child is stuck
-		wait "${job_pids[@]}" 2>/dev/null
+		kill -TERM "${job_pids[@]}" 2>/dev/null || true
+		wait "${job_pids[@]}" 2>/dev/null || true
 	fi
 
-	# Allow a brief moment for file system operations
 	sleep "${CLEANUP_SLEEP_SECONDS}"
 
 	if [[ -n "${FIFO}" ]]; then
-		# -k (kill) ensures no stray process blocks the removal
 		fuser -k "${FIFO}" 2>/dev/null || true
 		rm -f "${FIFO}"
 	fi
 }
 
 #######################################
-# Check whether value is numeric
+# Check whether a value consists solely of ASCII digits.
+# Globals:
+#   None
 # Arguments:
-#   Value
+#   1: Value to test
+# Outputs:
+#   None
 # Returns:
-#   0 if numeric
+#   0 if numeric, 1 otherwise
 #######################################
 is_numeric() {
 	[[ "$1" =~ ^[0-9]+$ ]]
 }
 
 #######################################
-# Round dimension to even number for FFmpeg
+# Convert a target dimension into an even FFmpeg expression.
+# Globals:
+#   None
 # Arguments:
-#   Dimension or -1
+#   1: Dimension in pixels or '-1'
 # Outputs:
-#   FFmpeg expression
+#   Writes FFmpeg expression to stdout.
+# Returns:
+#   0 always
 #######################################
 round_even() {
 	local value="$1"
-	if [[ "${value}" == "-1" ]]; then
-		printf '%s\n' "-1"
+	if [[ "${value}" == '-1' ]]; then
+		printf '%s\n' '-1'
 	else
 		printf 'trunc(%s/2)*2\n' "${value}"
 	fi
 }
 
 #######################################
-# Check whether FFmpeg supports encoder
+# Check whether FFmpeg provides a given encoder.
+# Globals:
+#   FFMPEG
 # Arguments:
-#   Encoder name
+#   1: Encoder name
+# Outputs:
+#   None
+# Returns:
+#   0 if supported, 1 otherwise
 #######################################
 ffmpeg_has_encoder() {
 	local target="$1"
+	local encoder
+
 	while read -r _ encoder _; do
-		if [[ "$encoder" == "$target" ]]; then
+		if [[ "${encoder}" == "${target}" ]]; then
 			return 0
 		fi
 	done < <("${FFMPEG}" -hide_banner -encoders 2>/dev/null)
 	return 1
 }
 
-
-###############################################################################
-# HTTP / FIFO Handling
-###############################################################################
-
 #######################################
-# Send HTTP headers and initialize FIFO.
+# Send HTTP response headers and create the output FIFO reader.
 # Globals:
 #   SERVER_PROTOCOL
 #   REQUEST_METHOD
 #   REMOTE_ADDR
 #   CONTENT_TYPE
-#   HEADER
 #   FIFO
+# Arguments:
+#   None
+# Outputs:
+#   Writes HTTP headers and stream body to stdout; logs disconnect to stderr.
+# Returns:
+#   0 on success; exits 0 on HEAD or 1 if FIFO creation fails.
 #######################################
 start_reply() {
-	if [[ "${SERVER_PROTOCOL}" == "HTTP" ]]; then
-		printf 'Content-type: %s\r\n' "${CONTENT_TYPE}"
-		for header in "${HEADER[@]}"; do
-			printf '%s\r\n' "${header}"
-		done
-		printf '\r\n'
+	local line
 
-		if [[ "${REQUEST_METHOD}" == "HEAD" ]]; then
+	if [[ "${SERVER_PROTOCOL:-}" == 'HTTP' ]]; then
+		printf 'Content-type: %s\r\n\r\n' "${CONTENT_TYPE}"
+		if [[ "${REQUEST_METHOD:-}" == 'HEAD' ]]; then
 			exit 0
 		fi
 	fi
 
 	FIFO="$(mktemp -u /tmp/externremux.XXXXXX.fifo)"
-	mkfifo "${FIFO}" || error "Failed to create FIFO"
+	mkfifo "${FIFO}" || error 'Failed to create FIFO'
 
-	# Pipe stderr of cat to a loop to catch "Broken pipe" errors silently.
-	# This runs in background and is tracked by 'jobs'.
-	cat "${FIFO}" <&- 2> >(while read -r line; do
-		if [[ "${line}" == *"Broken pipe"* ]] || [[ "${line}" == *"write error"* ]]; then
-			log INFO "Stream closed (${REMOTE_ADDR:-client} disconnected)"
-		else
-			log ERROR "cat: ${line}"
-		fi
-	done) &
+	cat "${FIFO}" <&- 2> >(
+		while IFS= read -r line; do
+			if [[ "${line}" == *'Broken pipe'* ]] \
+				|| [[ "${line}" == *'write error'* ]]; then
+				log INFO "Stream closed (${REMOTE_ADDR:-client} disconnected)"
+			else
+				log ERROR "cat: ${line}"
+			fi
+		done
+	) &
 }
-
-
-###############################################################################
-# Remux Implementations
-###############################################################################
 
 #######################################
 # Pass-through remux using cat.
-# Reads from stdin and writes to FIFO.
 # Globals:
 #   DEBUG
 #   FIFO
+# Arguments:
+#   None
+# Outputs:
+#   Streams stdin unchanged to FIFO.
+# Returns:
+#   0 always
 #######################################
 remux_cat() {
 	start_reply
@@ -299,53 +318,77 @@ remux_cat() {
 }
 
 #######################################
-# Perform live remux/transcoding using FFmpeg
+# Perform live remux/transcoding using FFmpeg.
 # Globals:
-#   FFMPEG, FFMPEG_AC, FFMPEG_VC, FFMPEG_PRESET
-#   FFMPEG_LOGLEVEL, FFMPEG_ANALYZEDURATION
-#   FFMPEG_PROBESIZE, FFMPEG_THREAD_QUEUE_SIZE
-#   FFMPEG_DI_NV, FFMPEG_DI_VA, FFMPEG_DI_QS
-#   FFMPEG_DI_SW, HWACCEL, DEBUG, FIFO, WIDTH
-#   HEIGHT, VBR, ABR, ABR_MONO, DEINTERLACE
-#   REMUX_PARAM_*, REMUX_VTYPE
+#   FFMPEG, FFMPEG_PRESET, FFMPEG_LOGLEVEL, FFMPEG_ANALYZEDURATION
+#   FFMPEG_PROBESIZE, FFMPEG_CRF, FFMPEG_GOP, FFMPEG_MAX_BITRATE
+#   FFMPEG_BUF_SIZE, FFMPEG_DI_NV, FFMPEG_DI_VA, FFMPEG_DI_QS, FFMPEG_DI_SW
+#   HWACCEL, DEBUG, FIFO, WIDTH, HEIGHT, VBR, ABR, ABR_MONO, DEINTERLACE
+#   VC, AC, FFMPEG_PID, REMUX_PARAM_FFMPEG_LOGLEVEL, REMUX_VTYPE
+# Arguments:
+#   None
+# Outputs:
+#   Writes transcoded MPEG-TS stream to FIFO and logs diagnostics to stderr.
+# Returns:
+#   0 always (sets global FFMPEG_PID)
 #######################################
 remux_ffmpeg() {
 	local ac="${AC}"
-	local ff_loglevel
-	local gop="${FFMPEG_GOP:-25}"
-	local hw_mode='none'   # none|vaapi|nvenc|qsv
+	local vc="${VC}"
+	local orig_vc
+	local codec_base=''
+	local hw_vc=''
 	local hwaccel="${HWACCEL}"
+	local hw_mode='none'
 	local hwdec=''
 	local hwdev=''
 	local hwenc_active=false
-	local vc="${VC}"
 	local vc_mode='fixed'
+	local deinterlace=false
+	local ff_loglevel
+	local gop="${FFMPEG_GOP}"
+	local max_bitrate="${FFMPEG_MAX_BITRATE}"
+	local buf_size="${FFMPEG_BUF_SIZE}"
+	local crf="${FFMPEG_CRF}"
+	local nv_preset
+	local w="${WIDTH:-'-1'}"
+	local h="${HEIGHT:-'-1'}"
+	local qw
+	local qh
+	local sw
+	local sh
+	local qsv_deint=''
 	local vf_string=''
-
+	local line
 	local -a a_opts=()
 	local -a filter_opts=()
+	local -a hw_input_params=()
+	local -a input_params=()
 	local -a v_opts=()
+	local -a ff_args=()
 
-	# ---------------------------------------------------------------------------
+	if [[ "${DEINTERLACE}" =~ ^(true|1)$ ]]; then
+		deinterlace=true
+	fi
+
 	# Video codec decision
-	# ---------------------------------------------------------------------------
 	case "${vc}" in
-		auto-h264)
-			vc_mode='auto-h264'
-			if [[ "${REMUX_VTYPE}" == '27' && -z "${WIDTH}" \
-				&& ! "${DEINTERLACE}" =~ ^(true|1)$ ]]; then
-				vc='copy'
+		auto-h264|auto-hevc)
+			vc_mode="${vc}"
+			if [[ "${vc}" == 'auto-h264' ]]; then
+				if [[ "${REMUX_VTYPE:-}" == '27' && -z "${WIDTH}" \
+					&& "${deinterlace}" == 'false' ]]; then
+					vc='copy'
+				else
+					vc='libx264'
+				fi
 			else
-				vc='libx264'
-			fi
-			;;
-		auto-hevc)
-			vc_mode='auto-hevc'
-			if [[ "${REMUX_VTYPE}" == '36' && -z "${WIDTH}" \
-				&& ! "${DEINTERLACE}" =~ ^(true|1)$ ]]; then
-				vc='copy'
-			else
-				vc='libx265'
+				if [[ "${REMUX_VTYPE:-}" == '36' && -z "${WIDTH}" \
+					&& "${deinterlace}" == 'false' ]]; then
+					vc='copy'
+				else
+					vc='libx265'
+				fi
 			fi
 			;;
 	esac
@@ -355,139 +398,129 @@ remux_ffmpeg() {
 		hwaccel='none'
 	fi
 
-	# Determine FFmpeg log level.
-	if [[ -n "${REMUX_PARAM_FFMPEG_LOGLEVEL}" ]]; then
+	# Determine FFmpeg log level
+	if [[ -n "${REMUX_PARAM_FFMPEG_LOGLEVEL:-}" ]]; then
 		ff_loglevel="${REMUX_PARAM_FFMPEG_LOGLEVEL}"
 	else
 		case "${DEBUG}" in
-			0) ff_loglevel="${FFMPEG_LOGLEVEL:-error}" ;;
+			0) ff_loglevel="${FFMPEG_LOGLEVEL}" ;;
 			1) ff_loglevel='warning' ;;
-			2) ff_loglevel='info'    ;;
-			*) ff_loglevel='debug'   ;;
+			2) ff_loglevel='info' ;;
+			*) ff_loglevel='debug' ;;
 		esac
 	fi
 
-	local -a input_params=(
+	input_params=(
 		'-loglevel' "${ff_loglevel}"
 		'-nostats'
 		'-fflags' '+genpts+igndts+discardcorrupt'
 		'-analyzeduration' "${FFMPEG_ANALYZEDURATION}"
 		'-probesize' "${FFMPEG_PROBESIZE}"
-		'-thread_queue_size' "${FFMPEG_THREAD_QUEUE_SIZE}"
 	)
 
-	# ---------------------------------------------------------------------------
-	# Hardware acceleration setup
-	# ---------------------------------------------------------------------------
+	# Hardware acceleration setup (validate encoder before mutating inputs)
 	if [[ "${hwaccel}" != 'none' && "${vc}" != 'copy' ]]; then
-		case "${hwaccel}:${vc}" in
-			vaapi:libx264)
-				vc='h264_vaapi'
-				hwenc_active=true
-				hwdec='vaapi'
-				hwdev='/dev/dri/renderD128'
-				hw_mode='vaapi'
-				input_params+=(
-					'-init_hw_device' "vaapi=myva:${hwdev}"
-					'-filter_hw_device' 'myva'
-				)
-				;;
-			vaapi:libx265)
-				vc='hevc_vaapi'
-				hwenc_active=true
-				hwdec='vaapi'
-				hwdev='/dev/dri/renderD128'
-				hw_mode='vaapi'
-				input_params+=(
-					'-init_hw_device' "vaapi=myva:${hwdev}"
-					'-filter_hw_device' 'myva'
-				)
-				;;
-			nvenc:libx264)
-				vc='h264_nvenc'
-				hwenc_active=true
-				hwdec='cuda'
-				hw_mode='nvenc'
-				;;
-			nvenc:libx265)
-				vc='hevc_nvenc'
-				hwenc_active=true
-				hwdec='cuda'
-				hw_mode='nvenc'
-				;;
-			qsv:libx264)
-				vc='h264_qsv'
-				hwenc_active=true
-				hwdec='qsv'
-				hw_mode='qsv'
-				;;
-			qsv:libx265)
-				vc='hevc_qsv'
-				hwenc_active=true
-				hwdec='qsv'
-				hw_mode='qsv'
-				;;
-			*)
-				log WARNING "Unsupported HWACCEL=${HWACCEL}, falling back to software."
-				hwaccel='none'
-				hwdec=''
-				hw_mode='none'
-				;;
+		orig_vc="${vc}"
+		case "${vc}" in
+			libx264) codec_base='h264' ;;
+			libx265) codec_base='hevc' ;;
+			*) codec_base='' ;;
 		esac
 
-		if [[ "${hwaccel}" != 'none' ]] && ! ffmpeg_has_encoder "${vc}"; then
-			log WARNING "Encoder ${vc} not found, falling back to software."
+		if [[ -n "${codec_base}" ]]; then
+			case "${hwaccel}" in
+				vaapi)
+					hw_vc="${codec_base}_vaapi"
+					hwdec='vaapi'
+					hwdev='/dev/dri/renderD128'
+					hw_input_params=(
+						'-init_hw_device' "vaapi=myva:${hwdev}"
+						'-filter_hw_device' 'myva'
+					)
+					;;
+				nvenc)
+					hw_vc="${codec_base}_nvenc"
+					hwdec='cuda'
+					;;
+				qsv)
+					hw_vc="${codec_base}_qsv"
+					hwdec='qsv'
+					hw_input_params=(
+						'-init_hw_device' 'qsv=hw'
+						'-filter_hw_device' 'hw'
+					)
+					;;
+				*)
+					log WARNING "Unsupported HWACCEL=${HWACCEL}; using SW."
+					hwaccel='none'
+					;;
+			esac
+		else
 			hwaccel='none'
-			hw_mode='none'
-			hwdec=''
-			hwdev=''
-			hwenc_active=false
 		fi
 
-		[[ -n "${hwdec}" ]] && input_params+=('-hwaccel' "${hwdec}")
-		[[ -n "${hwdev}" && "${hwaccel}" != 'vaapi' ]] && input_params+=('-hwaccel_device' "${hwdev}")
+		if [[ "${hwaccel}" != 'none' ]]; then
+			if ffmpeg_has_encoder "${hw_vc}"; then
+				vc="${hw_vc}"
+				hw_mode="${hwaccel}"
+				hwenc_active=true
+				input_params+=("${hw_input_params[@]}")
+				input_params+=('-hwaccel' "${hwdec}")
+				if [[ -n "${hwdev}" && "${hwaccel}" != 'vaapi' ]]; then
+					input_params+=('-hwaccel_device' "${hwdev}")
+				fi
+			else
+				log WARNING \
+					"Encoder ${hw_vc} not found, falling back to ${orig_vc}."
+				vc="${orig_vc}"
+				hwaccel='none'
+				hw_mode='none'
+			fi
+		fi
 	fi
 
-	log DEBUG1 "Video decision (${vc_mode}): input VTYPE=${REMUX_VTYPE} -> vc=${vc}"
+	log DEBUG1 "Video (${vc_mode}): VTYPE=${REMUX_VTYPE:-unset} -> vc=${vc}"
 
-	# ---------------------------------------------------------------------------
 	# Video options
-	# ---------------------------------------------------------------------------
 	if [[ "${vc}" == 'copy' ]]; then
 		v_opts+=('-c:v' 'copy' '-flags:v' '+global_header')
-		[[ "${REMUX_VTYPE}" == '27' ]] && v_opts+=('-bsf:v' 'h264_metadata=delete_filler=1,h264_mp4toannexb')
-		[[ "${REMUX_VTYPE}" == '36' ]] && v_opts+=('-bsf:v' 'hevc_mp4toannexb')
-	else
-		v_opts+=('-c:v' "${vc}")
-
-		# Ensure a fixed GOP for stable streaming and fast seeking.
-		# Disabling sc_threshold ensures keyframes are strictly interval-based.
-		v_opts+=('-g' "${gop}" '-sc_threshold' '0')
-
-		if [[ "${hw_mode}" == 'nvenc' ]]; then
-			local nv_preset
-			case "${FFMPEG_PRESET}" in
-				ultrafast) nv_preset='p1' ;;
-				superfast) nv_preset='p2' ;;
-				veryfast)  nv_preset='p3' ;;
-				faster)    nv_preset='p4' ;;
-				fast)      nv_preset='p5' ;;
-				medium)    nv_preset='p6' ;;
-				slow)      nv_preset='p7' ;;
-				*)         nv_preset='p4' ;;
-			esac
-			v_opts+=(
-				'-preset' "${nv_preset}"
-				'-tune' 'll'
-				'-forced-idr' '1'
-				'-delay' '0'
-			)
-		elif [[ "${hw_mode}" == 'qsv' ]]; then
-			# Force IDR frames at every GOP start
-			v_opts+=('-forced_idr' '1')
-		else
-			v_opts+=('-preset' "${FFMPEG_PRESET}" '-tune' 'zerolatency')
+		if [[ "${REMUX_VTYPE:-}" == '27' ]]; then
+			v_opts+=('-bsf:v' 'h264_metadata=delete_filler=1,h264_mp4toannexb')
+		elif [[ "${REMUX_VTYPE:-}" == '36' ]]; then
+			v_opts+=('-bsf:v' 'hevc_mp4toannexb')
 		fi
+	else
+		v_opts+=('-c:v' "${vc}" '-g' "${gop}" '-sc_threshold' '0')
+
+		case "${hw_mode}" in
+			nvenc)
+				case "${FFMPEG_PRESET}" in
+					ultrafast) nv_preset='p1' ;;
+					superfast) nv_preset='p2' ;;
+					veryfast)  nv_preset='p3' ;;
+					faster)    nv_preset='p4' ;;
+					fast)      nv_preset='p5' ;;
+					medium)    nv_preset='p6' ;;
+					slow)      nv_preset='p7' ;;
+					*)         nv_preset='p4' ;;
+				esac
+				v_opts+=(
+					'-preset' "${nv_preset}"
+					'-tune' 'll'
+					'-forced-idr' '1'
+					'-delay' '0'
+				)
+				;;
+			qsv)
+				v_opts+=('-forced_idr' '1')
+				;;
+			vaapi)
+				# VAAPI does not accept x264 -preset / -tune zerolatency flags.
+				;;
+			*)
+				v_opts+=('-preset' "${FFMPEG_PRESET}" '-tune' 'zerolatency')
+				;;
+		esac
 
 		if [[ -n "${VBR}" ]]; then
 			v_opts+=(
@@ -496,25 +529,17 @@ remux_ffmpeg() {
 				'-bufsize' "$((VBR * 2))k"
 			)
 		else
-			# Smart Bitrate: CRF for quality, with a safety cap for streaming.
-			local max_bitrate="${FFMPEG_MAX_BITRATE:-8000k}"
-			local buf_size="${FFMPEG_BUF_SIZE:-16000k}"
-			local crf="${FFMPEG_CRF:-23}"
-
-			if [[ "${hw_mode}" == 'nvenc' ]]; then
-				v_opts+=('-rc' 'vbr' '-cq' "${crf}" '-maxrate' "${max_bitrate}" '-bufsize' "${buf_size}")
-			elif [[ "${hw_mode}" == 'vaapi' ]]; then
-				v_opts+=('-rc' 'vbr' '-global_quality' "${crf}" '-maxrate' "${max_bitrate}" '-bufsize' "${buf_size}")
-			else
-				v_opts+=('-crf' "${crf}" '-maxrate' "${max_bitrate}" '-bufsize' "${buf_size}")
-			fi
+			case "${hw_mode}" in
+				nvenc) v_opts+=('-rc' 'vbr' '-cq' "${crf}") ;;
+				vaapi) v_opts+=('-rc' 'vbr' '-global_quality' "${crf}") ;;
+				*)     v_opts+=('-crf' "${crf}") ;;
+			esac
+			v_opts+=('-maxrate' "${max_bitrate}" '-bufsize' "${buf_size}")
 		fi
 	fi
 
-	# ---------------------------------------------------------------------------
 	# Audio options
-	# ---------------------------------------------------------------------------
-	if [[ "${ac}" == 'copy' ]]; then
+	if [[ "${ac}" == 'copy' || -z "${ABR}" ]]; then
 		a_opts+=('-c:a' 'copy')
 	else
 		a_opts+=('-acodec' "${ac}" '-b:a' "${ABR}k")
@@ -525,106 +550,103 @@ remux_ffmpeg() {
 		fi
 	fi
 
-	# ---------------------------------------------------------------------------
 	# Filters (deinterlacing & scaling)
-	# ---------------------------------------------------------------------------
 	if [[ "${vc}" != 'copy' ]]; then
-		local w="${WIDTH:--1}"
-		local h="${HEIGHT:--1}"
+		w="${WIDTH:--1}"
+		h="${HEIGHT:--1}"
+		log DEBUG2 "Filter: w=${w}, h=${h}, deinterlace=${deinterlace}"
 
-		log DEBUG2 "Filter Config: Width=${w}, Height=${h}, Deinterlace=${DEINTERLACE}"
-
-		if [[ "${hw_mode}" == 'nvenc' ]]; then
-			filter_opts+=('hwupload_cuda')
-			[[ "${DEINTERLACE}" =~ ^(true|1)$ ]] && filter_opts+=("${FFMPEG_DI_NV:-bwdif_cuda=mode=0:deint=1}")
-			w="$(round_even "${w}")"
-			h="$(round_even "${h}")"
-			[[ "${w}" != '-1' || "${h}" != '-1' ]] && filter_opts+=("scale_cuda=${w}:${h}")
-
-		elif [[ "${hw_mode}" == 'vaapi' ]]; then
-			filter_opts+=('format=nv12' 'hwupload')
-			[[ "${DEINTERLACE}" =~ ^(true|1)$ ]] && filter_opts+=("${FFMPEG_DI_VA:-deinterlace_vaapi}")
-			w="$(round_even "${w}")"
-			h="$(round_even "${h}")"
-			[[ "${w}" != '-1' || "${h}" != '-1' ]] && filter_opts+=("scale_vaapi=${w}:${h}")
-
-		elif [[ "${hw_mode}" == 'qsv' ]]; then
-			input_params+=(
-				'-init_hw_device' 'qsv=hw'
-				'-filter_hw_device' 'hw'
-			)
-			local qsv_deint=''
-			[[ "${DEINTERLACE}" =~ ^(true|1)$ ]] && qsv_deint="${FFMPEG_DI_QS:-deinterlace=1}"
-
-			local qw="${w}"
-			local qh="${h}"
-			[[ "${qw}" == '-1' ]] && qw='iw'
-			[[ "${qh}" == '-1' ]] && qh='ih'
-
-			filter_opts+=(
-				"vpp_qsv=${qsv_deint:+${qsv_deint}:}w=${qw}:h=${qh}"
-			)
-
-		else
-			[[ "${DEINTERLACE}" =~ ^(true|1)$ ]] && filter_opts+=("${FFMPEG_DI_SW:-yadif=0:-1:1}")
-			if [[ "${w}" != '-1' || "${h}" != '-1' ]]; then
-				local sw="${w}"
-				local sh="${h}"
-				[[ "${sw}" == '-1' ]] && sw='-2'
-				[[ "${sh}" == '-1' ]] && sh='-2'
-				filter_opts+=("scale=${sw}:${sh}")
-			fi
-		fi
+		case "${hw_mode}" in
+			nvenc)
+				filter_opts+=('hwupload_cuda')
+				if [[ "${deinterlace}" == 'true' ]]; then
+					filter_opts+=("${FFMPEG_DI_NV:-bwdif_cuda=mode=0:deint=1}")
+				fi
+				w="$(round_even "${w}")"
+				h="$(round_even "${h}")"
+				if [[ "${w}" != '-1' || "${h}" != '-1' ]]; then
+					filter_opts+=("scale_cuda=${w}:${h}")
+				fi
+				;;
+			vaapi)
+				filter_opts+=('format=nv12' 'hwupload')
+				if [[ "${deinterlace}" == 'true' ]]; then
+					filter_opts+=("${FFMPEG_DI_VA:-deinterlace_vaapi}")
+				fi
+				w="$(round_even "${w}")"
+				h="$(round_even "${h}")"
+				if [[ "${w}" != '-1' || "${h}" != '-1' ]]; then
+					filter_opts+=("scale_vaapi=${w}:${h}")
+				fi
+				;;
+			qsv)
+				if [[ "${deinterlace}" == 'true' ]]; then
+					qsv_deint="${FFMPEG_DI_QS:-deinterlace=1}"
+				fi
+				qw="${w}"
+				qh="${h}"
+				[[ "${qw}" == '-1' ]] && qw='iw'
+				[[ "${qh}" == '-1' ]] && qh='ih'
+				filter_opts+=(
+					"vpp_qsv=${qsv_deint:+${qsv_deint}:}w=${qw}:h=${qh}"
+				)
+				;;
+			*)
+				if [[ "${deinterlace}" == 'true' ]]; then
+					filter_opts+=("${FFMPEG_DI_SW:-yadif=0:-1:1}")
+				fi
+				if [[ "${w}" != '-1' || "${h}" != '-1' ]]; then
+					sw="${w}"
+					sh="${h}"
+					[[ "${sw}" == '-1' ]] && sw='-2'
+					[[ "${sh}" == '-1' ]] && sh='-2'
+					filter_opts+=("scale=${sw}:${sh}")
+				fi
+				;;
+		esac
 	fi
 
 	if (( ${#filter_opts[@]} > 0 )); then
-		vf_string=$(IFS=,; printf '%s' "${filter_opts[*]}")
+		vf_string="$(IFS=,; printf '%s' "${filter_opts[*]}")"
 	fi
 
-	# ---------------------------------------------------------------------------
 	# Execute FFmpeg
-	# ---------------------------------------------------------------------------
 	start_reply
 	exec 3<&0
 
-	# Construct final argument array for logging and execution.
-	local -a ff_args=(
+	ff_args=(
 		"${input_params[@]}"
 		'-i' '-'
 		"${v_opts[@]}"
 		"${a_opts[@]}"
 	)
-	[[ -n "${vf_string}" ]] && ff_args+=('-vf' "${vf_string}")
+	if [[ -n "${vf_string}" ]]; then
+		ff_args+=('-vf' "${vf_string}")
+	fi
 	ff_args+=('-f' 'mpegts' '-y' "${FIFO}")
 
 	if (( DEBUG >= 1 )); then
-		[[ "${hwenc_active}" == 'true' ]] && log DEBUG1 "HW acceleration active: ${hwaccel}"
+		if [[ "${hwenc_active}" == 'true' ]]; then
+			log DEBUG1 "HW acceleration active: ${hwaccel}"
+		fi
 		log DEBUG1 "FFmpeg command: ${FFMPEG} ${ff_args[*]}"
 	fi
 
-	# Start FFmpeg in background.
-	# Redirect stdout to /dev/null as data is written to FIFO.
-	# Process stderr through a while-loop to prefix FFmpeg log messages
-	# for better visibility in the system log.
-	"${FFMPEG}" "${ff_args[@]}" <&3 >/dev/null 2> >(while read -r line; do
-		printf 'FFmpeg: %s\n' "${line}" >&2
-	done) &
+	"${FFMPEG}" "${ff_args[@]}" <&3 >/dev/null 2> >(
+		while IFS= read -r line; do
+			printf 'FFmpeg: %s\n' "${line}" >&2
+		done
+	) &
 
-	readonly FFMPEG_PID=$!
+	FFMPEG_PID=$!
 	log DEBUG1 "FFmpeg started with PID ${FFMPEG_PID}"
 }
 
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
 
-###############################################################################
-# Main Execution
-###############################################################################
-
-# Check dependencies
-if [[ "${PROG}" != "cat" ]] && ! command -v "${FFMPEG}" >/dev/null 2>&1; then
-	error "Executable '${FFMPEG}' not found. Please install ffmpeg."
-fi
-
-DEBUG="${REMUX_PARAM_DEBUG:-$DEBUG}"
+DEBUG="${REMUX_PARAM_DEBUG:-${DEBUG}}"
 
 if [[ -n "${LOGGER}" ]]; then
 	exec 2> >("${LOGGER}" -t "vdr: [$$] ${0##*/}")
@@ -632,107 +654,109 @@ fi
 
 trap cleanup EXIT HUP INT TERM ABRT PIPE
 
-readonly info_client="${REMOTE_ADDR:+ to ${REMOTE_ADDR}}"
-readonly info_server="${SERVER_NAME:+ via ${SERVER_NAME}}${SERVER_PORT:+:${SERVER_PORT}}"
-readonly info_proto=" [${SERVER_PROTOCOL:-HTTP}${SERVER_SOFTWARE:+ / ${SERVER_SOFTWARE}}]"
+readonly INFO_CLIENT="${REMOTE_ADDR:+ to ${REMOTE_ADDR}}"
+readonly INFO_SERVER=\
+"${SERVER_NAME:+ via ${SERVER_NAME}}${SERVER_PORT:+:${SERVER_PORT}}"
+readonly INFO_PROTO=\
+" [${SERVER_PROTOCOL:-HTTP}${SERVER_SOFTWARE:+ / ${SERVER_SOFTWARE}}]"
 
 if (( DEBUG >= 1 )); then
-	log INFO "Starting externremux (pid=$$)${info_client}${info_server}${info_proto}"
+	log INFO \
+		"Starting externremux (pid=$$)${INFO_CLIENT}${INFO_SERVER}${INFO_PROTO}"
+	log DEBUG1 '--- Incoming parameters ---'
+	for param_name in $(compgen -v REMUX_PARAM_); do
+		log DEBUG1 "${param_name}=${!param_name}"
+	done
+	log DEBUG1 '-------------------------------'
 else
-	log INFO "Starting externremux (pid=$$)${info_client}${info_proto}"
+	log INFO "Starting externremux (pid=$$)${INFO_CLIENT}${INFO_PROTO}"
 fi
 
-log DEBUG1 "--- Incoming parameters ---"
-while IFS= read -r param; do log DEBUG1 "${param}"; done < <(env | grep '^REMUX_PARAM_')
-log DEBUG1 "-------------------------------"
+if (( ${REMUX_VPID:-0} <= 1 )); then
+	CONTENT_TYPE='audio/mpeg'
+else
+	CONTENT_TYPE='video/mp2t'
+fi
 
-[[ "${REMUX_VPID:-0}" -le 1 ]] && CONTENT_TYPE='audio/mpeg' || CONTENT_TYPE='video/mp2t'
-
-QUALITY="${REMUX_PARAM_QUALITY:-$QUALITY}"
+QUALITY="${REMUX_PARAM_QUALITY:-${QUALITY}}"
 log DEBUG1 "Quality Profile: ${QUALITY}"
 QUALITY="${QUALITY,,}"
 
 VC="${FFMPEG_VC}"
 AC="${FFMPEG_AC}"
 
-
-###############################################################################
-# Profile Logic & Parameter Mapping
-###############################################################################
-
-# The following variables define the stream's characteristics:
+# Profile definitions and parameter mapping:
 #
-# --- Core Parameters ---
-# VBR: Video bitrate (kbps). If empty, switches to Smart-Bitrate (CRF/CQ).
-# ABR: Audio bitrate (kbps).
-# WIDTH/HEIGHT: Target resolution. Empty or -1 keeps original/aspect ratio.
+# Core Parameters:
+#   VBR: Video bitrate (kbps). If empty, uses Smart-Bitrate (CRF/CQ).
+#   ABR: Audio bitrate (kbps). If empty, audio is copied.
+#   WIDTH/HEIGHT: Target resolution. Empty or -1 keeps original/aspect ratio.
 #
-# --- Internal Logic Switches (REMUX_PARAM_*) ---
-# VC (Video Codec): 
-#   - copy, libx264, libx265, h264_nvenc, hevc_vaapi, etc.
-#   - auto-h264 / auto-hevc: Smart detection (copies if source matches).
-# AC (Audio Codec):
-#   - copy, aac, mp2, libfdk_aac, etc.
-
+# Internal Logic Switches (REMUX_PARAM_*):
+#   VC (Video Codec):
+#     - copy, libx264, libx265, h264_nvenc, hevc_vaapi, etc.
+#     - auto-h264 / auto-hevc: Smart detection (copies if source matches).
+#   AC (Audio Codec):
+#     - copy, aac, mp2, libfdk_aac, etc.
 case "${QUALITY}" in
-	# --- SMART PROFILES ---
-	h264smart)  VBR='';   ABR=192; WIDTH='';    VC='auto-h264'; AC='aac'  ;;
-	hevcsmart)  VBR='';   ABR=192; WIDTH='';    VC='auto-hevc'; AC='aac'  ;;
+	# Smart profiles
+	h264smart)  VBR='';   ABR=192; WIDTH='';   VC='auto-h264'; AC='aac'  ;;
+	hevcsmart)  VBR='';   ABR=192; WIDTH='';   VC='auto-hevc'; AC='aac'  ;;
 
-	# --- FIXED RESOLUTIONS ---
-	1080p)      VBR=8000; ABR=192; WIDTH=1920;  ;;
-	720p)       VBR=4500; ABR=128; WIDTH=1280;  ;;
-	540p)       VBR=2000; ABR=96;  WIDTH=960;   ;;
+	# Fixed resolutions
+	1080p)      VBR=8000; ABR=192; WIDTH=1920 ;;
+	720p)       VBR=4500; ABR=128; WIDTH=1280 ;;
+	540p)       VBR=2000; ABR=96;  WIDTH=960  ;;
 
-	# --- SPECIAL MODES ---
-	copy)       VBR='';   ABR='';  WIDTH='';    VC='copy';      AC='copy' ;;
-	live|web)   VBR='';   ABR=192; WIDTH='';    VC='copy';      AC='aac'  ;;
+	# Special modes
+	copy)       VBR='';   ABR='';  WIDTH='';   VC='copy';      AC='copy' ;;
+	live|web)   VBR='';   ABR=192; WIDTH='';   VC='copy';      AC='aac'  ;;
 
-	# --- MOBILE ---
-	5g)         VBR=8000; ABR=160; WIDTH=1920;  ;;
-	lte)        VBR=3500; ABR=128; WIDTH=1280;  ;;
-	mobilesafe) VBR=1500; ABR=96;  WIDTH=960;   ;;
+	# Mobile
+	5g)         VBR=8000; ABR=160; WIDTH=1920 ;;
+	lte)        VBR=3500; ABR=128; WIDTH=1280 ;;
+	mobilesafe) VBR=1500; ABR=96;  WIDTH=960  ;;
 
-	# --- LEGACY ---
-	dsl1000)    VBR=96;   ABR=16;  WIDTH=160;   ;;
-	dsl2000)    VBR=128;  ABR=16;  WIDTH=160;   ;;
-	dsl3000)    VBR=256;  ABR=16;  WIDTH=320;   ;;
-	dsl6000)    VBR=378;  ABR=32;  WIDTH=320;   ;;
-	dsl16000)   VBR=512;  ABR=32;  WIDTH=480;   ;;
-	wlan11)     VBR=768;  ABR=64;  WIDTH=640;   ;;
-	wlan54)     VBR=2048; ABR=128; WIDTH='';    ;;
-	lan10)      VBR=4096; ABR='';  WIDTH='';    ;;
+	# Legacy
+	dsl1000)    VBR=96;   ABR=16;  WIDTH=160  ;;
+	dsl2000)    VBR=128;  ABR=16;  WIDTH=160  ;;
+	dsl3000)    VBR=256;  ABR=16;  WIDTH=320  ;;
+	dsl6000)    VBR=378;  ABR=32;  WIDTH=320  ;;
+	dsl16000)   VBR=512;  ABR=32;  WIDTH=480  ;;
+	wlan11)     VBR=768;  ABR=64;  WIDTH=640  ;;
+	wlan54)     VBR=2048; ABR=128; WIDTH=''   ;;
+	lan10)      VBR=4096; ABR='';  WIDTH='';   AC='copy' ;;
 
 	*)          error "Unknown quality '${QUALITY}'" ;;
 esac
 
-# Parameter Overrides
-ABR="${REMUX_PARAM_ABR:-$ABR}"
-AC="${REMUX_PARAM_AC:-$AC}"
-DEINTERLACE="${REMUX_PARAM_DEINTERLACE:-$DEINTERLACE}"
-HEIGHT="${REMUX_PARAM_HEIGHT:-$HEIGHT}"
-HWACCEL="${REMUX_PARAM_HWACCEL:-$HWACCEL}"
-PROG="${REMUX_PARAM_PROG:-$PROG}"
-VBR="${REMUX_PARAM_VBR:-$VBR}"
-VC="${REMUX_PARAM_VC:-$VC}"
-WIDTH="${REMUX_PARAM_WIDTH:-$WIDTH}"
+# Parameter overrides and normalization
+ABR="${REMUX_PARAM_ABR:-${ABR}}"
+AC="${REMUX_PARAM_AC:-${AC}}"
+DEINTERLACE="${REMUX_PARAM_DEINTERLACE:-${DEINTERLACE}}"
+HEIGHT="${REMUX_PARAM_HEIGHT:-${HEIGHT}}"
+HWACCEL="${REMUX_PARAM_HWACCEL:-${HWACCEL}}"
+PROG="${REMUX_PARAM_PROG:-${PROG}}"
+VBR="${REMUX_PARAM_VBR:-${VBR}}"
+VC="${REMUX_PARAM_VC:-${VC}}"
+WIDTH="${REMUX_PARAM_WIDTH:-${WIDTH}}"
 
-# Parameter normalisation
 AC="${AC,,}"
 DEINTERLACE="${DEINTERLACE,,}"
 HWACCEL="${HWACCEL,,}"
 PROG="${PROG,,}"
 VC="${VC,,}"
 
-# Advanced URL Filter Overrides
-FFMPEG_DI_NV="${REMUX_PARAM_DI_NV:-$FFMPEG_DI_NV}"
-FFMPEG_DI_QS="${REMUX_PARAM_DI_QS:-$FFMPEG_DI_QS}"
-FFMPEG_DI_SW="${REMUX_PARAM_DI_SW:-$FFMPEG_DI_SW}"
+# Advanced URL filter overrides
+FFMPEG_DI_NV="${REMUX_PARAM_DI_NV:-${FFMPEG_DI_NV}}"
+FFMPEG_DI_VA="${REMUX_PARAM_DI_VA:-${FFMPEG_DI_VA}}"
+FFMPEG_DI_QS="${REMUX_PARAM_DI_QS:-${FFMPEG_DI_QS}}"
+FFMPEG_DI_SW="${REMUX_PARAM_DI_SW:-${FFMPEG_DI_SW}}"
 
-
-###############################################################################
-# Execution and Process Management
-###############################################################################
+# Check dependencies after resolving PROG override
+if [[ "${PROG}" != 'cat' ]] && ! command -v "${FFMPEG}" >/dev/null 2>&1; then
+	error "Executable '${FFMPEG}' not found. Please install ffmpeg."
+fi
 
 case "${PROG}" in
 	cat)              remux_cat ;;
@@ -740,24 +764,20 @@ case "${PROG}" in
 	*)                error "Unknown remuxer program '${PROG}'" ;;
 esac
 
-# Check if a background process was started.
 if [[ -n "${FFMPEG_PID}" ]]; then
-	# Wait for the specific PID.
-	# We explicitly capture the exit status to handle it.
 	wait "${FFMPEG_PID}"
 	readonly EXIT_STATUS=$?
 
-	if (( EXIT_STATUS == 0 || EXIT_STATUS == 130 || EXIT_STATUS == 143 )); then
-		# Normal termination (0) or Interrupted (130 = SIGINT, 143 = SIGTERM).
-		log INFO "FFmpeg process ${FFMPEG_PID} terminated normally (status ${EXIT_STATUS})."
+	# 0=OK, 130=SIGINT, 143=SIGTERM, 224=AVERROR(EPIPE) on client disconnect
+	if (( EXIT_STATUS == 0 || EXIT_STATUS == 130 || EXIT_STATUS == 143 \
+		|| EXIT_STATUS == 224 )); then
+		log INFO \
+			"FFmpeg ${FFMPEG_PID} exited normally (status ${EXIT_STATUS})."
 	else
-		# Real errors.
-		log ERROR "FFmpeg process ${FFMPEG_PID} failed with exit status ${EXIT_STATUS}."
-		cleanup
+		log ERROR "FFmpeg process ${FFMPEG_PID} failed (status ${EXIT_STATUS})."
 		exit "${EXIT_STATUS}"
 	fi
 else
-	# Fallback for remux_cat which does not set FFMPEG_PID.
 	wait
 fi
 
