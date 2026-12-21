@@ -1,0 +1,100 @@
+# .updatecli/updatecli.d/web-assets.yml
+
+name: "Track and update offline web UI vendor assets"
+
+scms:
+  default:
+    kind: github
+    spec:
+      user: '{{ .github.user }}'
+      email: '{{ .github.email }}'
+      owner: '{{ requiredEnv "UPDATECLI_GITHUB_OWNER" }}'
+      repository: '{{ .github.repository }}'
+      token: '{{ requiredEnv "UPDATECLI_GITHUB_TOKEN" }}'
+      username: '{{ requiredEnv "UPDATECLI_GITHUB_OWNER" }}'
+      branch: '{{ .github.branch }}'
+
+sources:
+  uikit:
+    name: Get latest UIkit release version
+    kind: githubrelease
+    spec:
+      owner: "uikit"
+      repository: "uikit"
+      token: '{{ requiredEnv "UPDATECLI_GITHUB_TOKEN" }}'
+      username: '{{ requiredEnv "UPDATECLI_GITHUB_OWNER" }}'
+      versionfilter:
+        kind: "semver"
+    transformers:
+      - trimprefix: "v"
+
+  hls:
+    name: Get latest hls.js release version
+    kind: githubrelease
+    spec:
+      owner: "video-dev"
+      repository: "hls.js"
+      token: '{{ requiredEnv "UPDATECLI_GITHUB_TOKEN" }}'
+      username: '{{ requiredEnv "UPDATECLI_GITHUB_OWNER" }}'
+      versionfilter:
+        kind: "semver"
+    transformers:
+      - trimprefix: "v"
+
+  mpegts:
+    name: Get latest mpegts.js release version
+    kind: githubrelease
+    spec:
+      owner: "xqq"
+      repository: "mpegts.js"
+      token: '{{ requiredEnv "UPDATECLI_GITHUB_TOKEN" }}'
+      username: '{{ requiredEnv "UPDATECLI_GITHUB_OWNER" }}'
+      versionfilter:
+        kind: "semver"
+    transformers:
+      - trimprefix: "v"
+
+targets:
+  uikit:
+    name: Update Dockerfile ARG UIKIT_VER
+    kind: dockerfile
+    scmid: default
+    sourceid: uikit
+    spec:
+      file: Dockerfile
+      instruction:
+        keyword: ARG
+        matcher: UIKIT_VER
+
+  hls:
+    name: Update Dockerfile ARG HLS_VER
+    kind: dockerfile
+    scmid: default
+    sourceid: hls
+    spec:
+      file: Dockerfile
+      instruction:
+        keyword: ARG
+        matcher: HLS_VER
+
+  mpegts:
+    name: Update Dockerfile ARG MPEGTS_VER
+    kind: dockerfile
+    scmid: default
+    sourceid: mpegts
+    spec:
+      file: Dockerfile
+      instruction:
+        keyword: ARG
+        matcher: MPEGTS_VER
+
+actions:
+  default:
+    kind: github/pullrequest
+    scmid: default
+    title: 'chore(web): bump offline vendor assets'
+    spec:
+      merge:
+        strategy: auto
+      labels:
+        - "web-assets"

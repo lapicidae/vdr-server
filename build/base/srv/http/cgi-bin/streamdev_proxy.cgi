@@ -17,7 +17,8 @@ readonly CGI_DIR
 
 readonly VDR_HOST='127.0.0.1'
 readonly STREAMDEV_PORT='3000'
-readonly RESPONSE_DELAY='1'     # Settle time for streamdev response (in seconds)
+readonly STREAM_CONNECT_TIMEOUT=5
+readonly STREAM_IDLE_TIMEOUT=15
 
 readonly DEBUG="${DEBUG:-0}"
 
@@ -34,9 +35,7 @@ readonly HLS_CORE_FLAGS='delete_segments+temp_file+discont_start'
 readonly HLS_ROOT="${CGI_DIR}/../hls"
 
 # Global variables
-FIFO_PATH="/tmp/streamdev-proxy-$$.fifo"
 PARENT_PROC='unknown'
-STREAM_BG_PID=''
 
 
 ###############################################################################
@@ -62,7 +61,16 @@ log_debug() {
 #   The value of the parameter.
 #######################################
 get_query_param() {
-	printf '%s' "${QUERY_STRING:-}" | sed -n "s/.*$1=\([^&]*\).*/\1/p"
+	printf '&%s' "${QUERY_STRING:-}" | sed -n "s/.*&$1=\([^&]*\).*/\1/p"
+}
+
+#######################################
+# Send common HLS playlist response headers.
+#######################################
+send_hls_headers() {
+	printf 'Content-Type: application/vnd.apple.mpegurl\r\n'
+	printf 'Access-Control-Allow-Origin: *\r\n'
+	printf 'Cache-Control: no-cache, no-store, must-revalidate\r\n\r\n'
 }
 
 #######################################
@@ -99,6 +107,8 @@ run_hls_watchdog() {
 		if [ "${active_clients}" -eq 0 ]; then
 			log_debug "Watchdog: No clients for ${chan_dir##*/}. Terminating FFmpeg."
 			kill -TERM "${ffmpeg_pid}" 2>/dev/null || :
+			sleep 1
+			kill -KILL "${ffmpeg_pid}" 2>/dev/null || :
 			break
 		fi
 	done
@@ -106,27 +116,9 @@ run_hls_watchdog() {
 	rm -rf "${chan_dir:?}"
 }
 
-#######################################
-# Clean up background processes and files.
-#######################################
-cleanup() {
-	exit_code=$?
-	trap '' EXIT HUP INT TERM ABRT PIPE
-
-	if [ -n "${STREAM_BG_PID}" ]; then
-		kill "${STREAM_BG_PID}" 2>/dev/null || :
-	fi
-
-	[ -p "${FIFO_PATH}" ] && rm -f "${FIFO_PATH}"
-	exit "${exit_code}"
-}
-
-
 ###############################################################################
 # Main Logic
 ###############################################################################
-
-trap cleanup EXIT INT TERM
 
 if [ "${DEBUG}" -eq 1 ]; then
 	PARENT_PROC=$(ps -p "$PPID" -o comm= 2>/dev/null || printf 'unknown')
@@ -137,9 +129,16 @@ mode=$(get_query_param "mode")
 level=$(get_query_param "level")
 
 if [ -z "${target_path}" ]; then
-	printf "Status: 400 Bad Request\r\n\r\n"
+	printf 'Status: 400 Bad Request\r\n\r\n'
 	exit 1
 fi
+
+case "/${target_path}/" in
+	*/../*)
+		printf 'Status: 400 Bad Request\r\n\r\n'
+		exit 1
+		;;
+esac
 
 # --- HLS ROUTING ---
 if [ "${mode}" = "hls" ]; then
@@ -169,37 +168,44 @@ if [ "${mode}" = "hls" ]; then
 	mkdir -p "${channel_dir}"
 
 	# [LOCKED START] Prevent race conditions if multiple clients start same channel.
-	exec 9>"${channel_dir}/ffmpeg.lock"
+	has_flock=0
 	if command -v flock >/dev/null 2>&1; then
+		has_flock=1
+	fi
+	exec 9>"${channel_dir}/ffmpeg.lock"
+	if [ "${has_flock}" -eq 1 ]; then
 		flock -x 9
 	else
 		log_debug "Warning: flock not found. Race condition protection disabled."
 	fi
 
 	session_src="${REMOTE_ADDR:-anon}${HTTP_USER_AGENT:-none}"
-	client_session_id=$(printf '%s' "${session_src}" | tr -cd '[:alnum:]')
+	client_session_id=$(printf '%s' "${session_src}" | cksum | cut -d' ' -f1)
 	touch "${channel_dir}/client_${client_session_id}.ref"
 
 	chan_pid_file="${channel_dir}/ffmpeg.pid"
 	curr_pid=$(cat "${chan_pid_file}" 2>/dev/null || :)
 
 	if [ -z "${curr_pid}" ] || ! kill -0 "${curr_pid}" 2>/dev/null; then
-		# Clean up all HLS artifacts for a fresh start. 
+		# Clean up all HLS artifacts for a fresh start.
 		rm -f "${channel_dir}"/seg_* "${channel_dir}/init.mp4" \
-			  "${channel_dir}/stream.m3u8" "${channel_dir}/master.m3u8" "${channel_dir}/index.m3u8"
+			"${channel_dir}/stream.m3u8" "${channel_dir}/master.m3u8" "${channel_dir}/index.m3u8"
 
 		log_debug "HLS: Starting FFmpeg instance for channel ${channel_id}..."
 
+		set -- -y -loglevel fatal -nostats
 		if [ "${HLS_SEGMENT_TYPE}" = "fmp4" ]; then
-			# Logic for fragmented MP4 segments
-			setsid ffmpeg -y \
-				-loglevel fatal -nostats \
-				-fflags +genpts+igndts+nobuffer \
-				-flags +low_delay \
-				-i "http://${VDR_HOST}:${STREAMDEV_PORT}/${target_path}" \
-				-c:v copy \
-    			-c:a "${HLS_AUDIO_CODEC}" -ac "${HLS_AUDIO_CHANNELS}" -b:a "${HLS_AUDIO_BITRATE}" \
-				-bsf:v "dump_extra=freq=keyframe" \
+			set -- "$@" -fflags +genpts+igndts+nobuffer -flags +low_delay
+		fi
+
+		set -- "$@" \
+			-i "http://${VDR_HOST}:${STREAMDEV_PORT}/${target_path}" \
+			-c:v copy \
+			-c:a "${HLS_AUDIO_CODEC}" -ac "${HLS_AUDIO_CHANNELS}" -b:a "${HLS_AUDIO_BITRATE}" \
+			-bsf:v "dump_extra=freq=keyframe"
+
+		if [ "${HLS_SEGMENT_TYPE}" = "fmp4" ]; then
+			set -- "$@" \
 				-sn -ignore_unknown \
 				-avoid_negative_ts make_zero \
 				-f hls \
@@ -210,30 +216,26 @@ if [ "${mode}" = "hls" ]; then
 				-master_pl_name "master.m3u8" \
 				-hls_flags "${HLS_CORE_FLAGS}+independent_segments" \
 				-hls_segment_filename "${channel_dir}/seg_%05d.m4s" \
-				"${channel_dir}/stream.m3u8" >/dev/null 2>&1 &
+				"${channel_dir}/stream.m3u8"
 		else
-			# Logic for MPEG-TS segments
-			setsid ffmpeg -y \
-				-loglevel fatal -nostats \
-				-i "http://${VDR_HOST}:${STREAMDEV_PORT}/${target_path}" \
-				-c:v copy \
-    			-c:a "${HLS_AUDIO_CODEC}" -ac "${HLS_AUDIO_CHANNELS}" -b:a "${HLS_AUDIO_BITRATE}" \
-				-bsf:v "dump_extra=freq=keyframe" \
+			set -- "$@" \
 				-f hls \
 				-hls_time "${HLS_SEG_TIME}" \
 				-hls_list_size "${HLS_LIST_SIZE}" \
+				-master_pl_name "master.m3u8" \
 				-hls_flags "${HLS_CORE_FLAGS}+omit_endlist+periodic_rekey" \
 				-hls_segment_type mpegts \
-				-master_pl_name "master.m3u8" \
 				-mpegts_flags +initial_discontinuity+resend_headers \
 				-hls_segment_filename "${channel_dir}/seg_%05d.ts" \
-				"${channel_dir}/stream.m3u8" >/dev/null 2>&1 &
+				"${channel_dir}/stream.m3u8"
 		fi
+
+		setsid ffmpeg "$@" >/dev/null 2>&1 &
 
 		new_pid=$!
 		printf '%s\n' "${new_pid}" > "${chan_pid_file}"
 		( set -m; run_hls_watchdog "${new_pid}" "${channel_dir}" & ) >/dev/null 2>&1
-		
+
 		# Wait for the playlist to become available (robust detection).
 		hls_retry=20
 		while [ ! -f "${channel_dir}/master.m3u8" ] && [ "${hls_retry}" -gt 0 ]; do
@@ -243,30 +245,24 @@ if [ "${mode}" = "hls" ]; then
 	fi
 
 	# Lock is implicitly released on exit, but manual release for clarity.
-	if command -v flock >/dev/null 2>&1; then flock -u 9; fi
+	if [ "${has_flock}" -eq 1 ]; then flock -u 9; fi
 
 	# --- Serve Master Playlist ---
 	if [ "${level}" != "media" ]; then
 		if [ -f "${channel_dir}/master.m3u8" ]; then
-			printf "Content-Type: application/vnd.apple.mpegurl\r\n"
-			printf "Access-Control-Allow-Origin: *\r\n"
-			printf "Cache-Control: no-cache, no-store, must-revalidate\r\n\r\n"
-
+			send_hls_headers
 			# Redirect 'stream.m3u8' back to this CGI to handle path rewriting.
 			sed "s|stream.m3u8|streamdev_proxy.cgi?path=${target_path}\&mode=hls\&level=media|g" \
 				"${channel_dir}/master.m3u8"
 		else
-			printf "Status: 504 Gateway Timeout\r\n\r\n"
+			printf 'Status: 504 Gateway Timeout\r\n\r\n'
 		fi
 		exit 0
 	fi
 
 	# --- Serve Media Playlist (Variant Stream) ---
 	if [ -f "${channel_dir}/stream.m3u8" ]; then
-		printf "Content-Type: application/vnd.apple.mpegurl\r\n"
-		printf "Access-Control-Allow-Origin: *\r\n"
-		printf "Cache-Control: no-cache, no-store, must-revalidate\r\n\r\n"
-
+		send_hls_headers
 		# Rewrite segment and init file paths to the static HLS directory.
 		# The init.mp4 replacement is harmless for mpegts as it won't be found.
 		# The segment replacement is extension-agnostic.
@@ -275,7 +271,7 @@ if [ "${mode}" = "hls" ]; then
 			-e '/#EXTM3U/a#EXT-X-ALLOW-CACHE:NO' \
 			"${channel_dir}/stream.m3u8"
 	else
-		printf "Status: 504 Gateway Timeout\r\n\r\n"
+		printf 'Status: 504 Gateway Timeout\r\n\r\n'
 	fi
 	exit 0
 fi
@@ -300,27 +296,13 @@ printf "Expires: 0\r\n\r\n"
 
 if [ "${is_m3u}" -eq 1 ]; then
 	log_debug "Mode: Playlist (M3U)"
-	{
-		printf "GET /%s HTTP/1.0\r\n" "${target_path}"
-		printf "Host: %s\r\n\r\n" "${VDR_HOST}"
-		sleep "${RESPONSE_DELAY}"
-	} | exec nc -w 10 "${VDR_HOST}" "${STREAMDEV_PORT}" | sed '1,/^\r$/d'
+	exec curl -fsS --connect-timeout "${STREAM_CONNECT_TIMEOUT}" --max-time 10 \
+		"http://${VDR_HOST}:${STREAMDEV_PORT}/${target_path}"
 else
 	log_debug "Mode: Stream (MPEG-TS) for ${target_path}"
-	[ -p "${FIFO_PATH}" ] || mkfifo "${FIFO_PATH}"
-
-	(
-		printf "GET /%s HTTP/1.0\r\n" "${target_path}"
-		printf "Host: %s\r\n" "${VDR_HOST}"
-		printf "Connection: keep-alive\r\n\r\n"
-		exec tail -f /dev/null
-	) > "${FIFO_PATH}" &
-
-	STREAM_BG_PID=$!
-	# Run nc in the background and wait for it. This ensures signals are trapped
-	# correctly, allowing cleanup to run if the connection is dropped.
-	nc "${VDR_HOST}" "${STREAMDEV_PORT}" < "${FIFO_PATH}" &
-	wait "$!"
+	exec curl -fsS --no-buffer --connect-timeout "${STREAM_CONNECT_TIMEOUT}" \
+		--speed-limit 1 --speed-time "${STREAM_IDLE_TIMEOUT}" \
+		"http://${VDR_HOST}:${STREAMDEV_PORT}/${target_path}"
 fi
 
 

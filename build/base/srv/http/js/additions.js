@@ -4,7 +4,7 @@
  * * @requires UIkit 3.x (https://getuikit.com/)
  */
 
-document.addEventListener("DOMContentLoaded", async () => {
+(window.onAppReady || ((fn) => document.addEventListener('DOMContentLoaded', fn)))(async () => {
 
 	// --- 1. DOM Element References ---
 	/** @type {HTMLElement|null} */
@@ -153,14 +153,111 @@ document.addEventListener("DOMContentLoaded", async () => {
 	};
 
 	/**
-	 * Global UIkit event listener to prevent tooltips from appearing on touch devices.
-	 * Improves mobile UX by avoiding "sticky" tooltips.
+	 * Initializes the theme toggle button and OS-level preference syncing.
+	 * Must run after initGlobalUI() so dynamically injected #theme-toggler exists.
+	 * @returns {void}
 	 */
-	UIkit.util.on(document, 'beforeshow', '.uk-tooltip', (e) => {
-		if ('ontouchstart' in window || navigator.maxTouchPoints > 0) {
-			e.preventDefault();
-		}
-	});
+	const initThemeHandler = () => {
+		/** @type {HTMLElement|null} */
+		const themeToggler = document.getElementById('theme-toggler');
+		/** @type {HTMLLinkElement|null} */
+		const lightLink = document.getElementById('theme-light');
+		/** @type {HTMLLinkElement|null} */
+		const darkLink = document.getElementById('theme-dark');
+		if (!themeToggler || !lightLink || !darkLink || typeof window.applyTheme !== 'function') return;
+
+		/** @type {MediaQueryList} */
+		const darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
+
+		/**
+		 * Ensures the correct icon is visible on page load without breaking UIkit toggle state.
+		 * @param {string} currentTheme - The theme currently in use.
+		 * @returns {void}
+		 */
+		const initIconState = (currentTheme) => {
+			document.querySelectorAll('.theme-icon-toggle').forEach((icon) => {
+				const targetIconFor = icon.getAttribute('data-theme-icon');
+				icon.hidden = (targetIconFor === currentTheme);
+			});
+		};
+
+		const effectiveTheme = document.documentElement.getAttribute('data-theme')
+			|| (darkQuery.matches ? 'dark' : 'light');
+		initIconState(effectiveTheme);
+
+		themeToggler.addEventListener('click', () => {
+			// Do not call preventDefault() so UIkit's uk-toggle fade animation runs.
+			const current = document.documentElement.getAttribute('data-theme');
+			const next = current === 'dark' ? 'light' : 'dark';
+			window.applyTheme(next, true);
+		});
+
+		darkQuery.addEventListener('change', (event) => {
+			if (!window.getSavedTheme?.()) {
+				const systemTheme = event.matches ? 'dark' : 'light';
+				const current = document.documentElement.getAttribute('data-theme');
+				if (current !== systemTheme) {
+					window.applyTheme(systemTheme, false);
+					UIkit.toggle(themeToggler).toggle();
+				}
+			}
+		});
+	};
+
+	/**
+	 * Initializes client-side live filtering on directory listing pages (index.cgi).
+	 * No-op when #dir-filter or #dir-list is absent.
+	 * @returns {void}
+	 */
+	const initDirectoryFilter = () => {
+		/** @type {HTMLInputElement|null} */
+		const input = document.getElementById('dir-filter');
+		/** @type {HTMLElement|null} */
+		const list = document.getElementById('dir-list');
+		if (!input || !list) return;
+
+		/** @type {HTMLElement|null} */
+		const countEl = document.getElementById('dir-filter-count');
+		/** @type {HTMLElement|null} */
+		const emptyEl = document.getElementById('dir-filter-empty');
+
+		const items = Array.from(list.children)
+			.filter((el) => !el.hasAttribute('data-dir-parent'))
+			.map((el) => ({
+				el,
+				text: (el.querySelector('.uk-link-heading')?.textContent || el.textContent || '').toLowerCase()
+			}));
+
+		const total = items.length;
+		const applyFilter = () => {
+			const query = input.value.trim().toLowerCase();
+			let visible = 0;
+
+			for (const item of items) {
+				const match = !query || item.text.includes(query);
+				item.el.hidden = !match;
+				if (match) visible++;
+			}
+
+			if (countEl && total > 0) {
+				countEl.textContent = query ? `${visible} / ${total}` : String(total);
+				countEl.hidden = false;
+			}
+			if (emptyEl) {
+				emptyEl.hidden = !(query && visible === 0);
+			}
+		};
+
+		input.addEventListener('input', applyFilter);
+		input.addEventListener('keydown', (e) => {
+			if (e.key === 'Escape' && input.value) {
+				input.value = '';
+				applyFilter();
+			}
+		});
+
+		applyFilter();
+	};
 
 	// --- 4. Initialization Execution ---
 
@@ -168,6 +265,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 	await initGlobalUI();
 
 	// Execute general helpers
+	initThemeHandler();
+	initDirectoryFilter();
 	replaceHostPlaceholders();
 	handleToTop();
 

@@ -11,7 +11,22 @@ RUN --mount=type=bind,source=build/install.sh,target=/tmp/install.sh \
     --mount=type=bind,source=build/tmp,target=/tmp/patches \
     /usr/bin/bash /tmp/install.sh s6
 
-# --- Stage 2: build AUR packages, VDR & channellogos ---
+# --- Stage 2: offline web UI vendor assets ---
+FROM archlinux:latest AS web-assets
+
+ARG UIKIT_VER=3.25.33
+ARG HLS_VER=1.7.5
+ARG MPEGTS_VER=1.8.2
+
+ADD https://cdn.jsdelivr.net/npm/uikit@$UIKIT_VER/dist/css/uikit.min.css /web-assets/css/uikit.min.css
+ADD https://cdn.jsdelivr.net/npm/uikit@$UIKIT_VER/dist/js/uikit.min.js /web-assets/js/uikit.min.js
+ADD https://cdn.jsdelivr.net/npm/uikit@$UIKIT_VER/dist/js/uikit-icons.min.js /web-assets/js/uikit-icons.min.js
+ADD https://cdn.jsdelivr.net/npm/hls.js@$HLS_VER/dist/hls.min.js /web-assets/js/hls.min.js
+ADD https://cdn.jsdelivr.net/npm/mpegts.js@$MPEGTS_VER/dist/mpegts.min.js /web-assets/js/mpegts.min.js
+
+RUN chmod -R u=rwX,go=rX /web-assets && find /web-assets -exec touch -h -d '@0' {} +
+
+# --- Stage 3: build AUR packages, VDR & channellogos ---
 FROM archlinux:latest AS builder
 
 ARG buildOptimize="true" \
@@ -38,7 +53,7 @@ RUN --mount=type=bind,source=build/install.sh,target=/tmp/install.sh \
     --mount=type=bind,source=build/tmp,target=/tmp/patches \
     /usr/bin/bash /tmp/install.sh build-vdr
 
-# --- Stage 3: minimal runtime image ---
+# --- Stage 4: minimal runtime image ---
 FROM archlinux:latest
 
 ARG buildOptimize="true" \
@@ -66,6 +81,7 @@ RUN --mount=type=bind,source=build/install.sh,target=/tmp/install.sh \
     /usr/bin/bash /tmp/install.sh runtime-vdr
 
 COPY --from=s6 /s6-root/ /
+COPY --from=web-assets /web-assets/ /srv/http/
 COPY --from=builder --chown=vdr:vdr /out-logos/channellogos.tar.xz /defaults/
 COPY --from=builder --chmod=755 /out-logos/picon /usr/local/bin/picon
 COPY build/base/ /

@@ -31,7 +31,11 @@
 								</div>
 							</li>
 						</ul>
-						<a class="uk-navbar-toggle uk-hidden@m" uk-navbar-toggle-icon uk-toggle href="#off-canvas"></a>
+						<a id="theme-toggler" class="uk-navbar-toggle uk-margin-small-left" href="#" uk-toggle="target: .theme-icon-toggle; animation: uk-animation-fade" aria-label="Toggle theme">
+							<span class="theme-icon-toggle" uk-icon="icon: moon" data-theme-icon="dark" uk-tooltip="title: Switch to dark mode; pos: bottom"></span>
+							<span class="theme-icon-toggle" uk-icon="icon: sun" data-theme-icon="light" uk-tooltip="title: Switch to light mode; pos: bottom" hidden></span>
+						</a>
+						<a class="uk-navbar-toggle uk-hidden@m uk-margin-small-left" uk-navbar-toggle-icon uk-toggle href="#off-canvas"></a>
 					</div>
 				</div>
 
