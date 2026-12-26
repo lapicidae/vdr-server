@@ -1,0 +1,57 @@
+# This PKGBUILD is part of the VDR4Arch project [https://github.com/vdr4arch]
+
+# Maintainer: Christopher Reimer <mail+vdr4arch[at]c-reimer[dot]de>
+pkgname=vdr-vnsiserver
+pkgver=1.8.4
+pkgrel=4
+_vdrapi=13
+epoch=2
+url="https://github.com/vdr-projects/vdr-plugin-vnsiserver"
+arch=('x86_64' 'i686' 'arm' 'armv6h' 'armv7h' 'aarch64')
+license=('GPL2')
+pkgdesc="VDR plugin to handle Kodi clients"
+depends=('gcc-libs' "vdr-api>=${_vdrapi}")
+_plugname=${pkgname//vdr-/}
+source=("$pkgname-$pkgver.tar.gz::https://github.com/vdr-projects/vdr-plugin-vnsiserver/archive/refs/tags/$pkgver.tar.gz"
+        "50-$_plugname.conf"
+        "vnsisocket-graceful-shutdown.patch::https://github.com/user-attachments/files/36284685/vnsisocket-graceful-shutdown.patch"
+        "vdr-2.7.8-recording-delete.patch::https://github.com/vdr-projects/vdr-plugin-vnsiserver/commit/076127cca9a7743a58e8824ffe9082ef44e9207e.patch"
+        "parser-process-ts-packet-ret.patch::https://github.com/vdr-projects/vdr-plugin-vnsiserver/commit/d749ef167b2b215c6eeaafcf8b48abd5e3920530.patch"
+        "streamer-retune-channel-id.patch::https://github.com/vdr-projects/vdr-plugin-vnsiserver/commit/762e10e303c9041e6ab3127da3b6c4e002b9e0c2.patch"
+        "videoinput-eit-injection.patch::https://github.com/vdr-projects/vdr-plugin-vnsiserver/commit/215054e4a269dd5f64a7582855d2f998662c0e61.patch")
+backup=("etc/vdr/conf.avail/50-$_plugname.conf"
+        'var/lib/vdr/plugins/vnsiserver/allowed_hosts.conf')
+sha256sums=('c8fe885a979dd9b6ba1536b9141096fe228975a39e08077218d845e7f2f0a947'
+            '0e03e0df28b8210e3813536c7945b94e4c13ac775eb2c8d25403f90aa8f3c74c'
+            '3506c54a1b555bb4a04ffcb9aca0531de281d32726d394a9ebbfa55054977131'
+            'fe98a8815b13ba2e1e7988670a3c8e108132c79ee154c2a1a1632644d7688da6'
+            'b57dc4d32b22e1d9b6170bc2eee67e0bdf844a02dff89e9f02853d8105f7fdcf'
+            '6e63d975597f2a82a4fa6a1bb58f4e9eab8d8b0e29b1bf2983f322e038c35caa'
+            'cf1f14e36b2e155e6fe97c7b64442757dad79c7c18ce648ac65fa25e13587fc1')
+
+prepare() {
+  cd "${srcdir}/vdr-plugin-$_plugname-$pkgver"
+  patch -p1 -i "${srcdir}/vnsisocket-graceful-shutdown.patch"
+  patch -p1 -i "${srcdir}/vdr-2.7.8-recording-delete.patch"
+  patch -p1 -i "${srcdir}/parser-process-ts-packet-ret.patch"
+  patch -p1 -i "${srcdir}/streamer-retune-channel-id.patch"
+  patch -p1 -i "${srcdir}/videoinput-eit-injection.patch"
+}
+
+build() {
+  cd "${srcdir}/vdr-plugin-$_plugname-$pkgver"
+  make
+}
+
+package() {
+  cd "${srcdir}/vdr-plugin-$_plugname-$pkgver"
+  make DESTDIR="${pkgdir}" install
+
+  mkdir -p "$pkgdir/var/lib/vdr/plugins"
+  cp -r vnsiserver "$pkgdir/var/lib/vdr/plugins"
+
+  mkdir -p "$pkgdir/etc/vdr/conf.avail"
+  install -Dm644 "$srcdir/50-$_plugname.conf" "$pkgdir/etc/vdr/conf.avail/50-$_plugname.conf"
+
+  chown -R 666:666 "$pkgdir/var/lib/vdr"
+}

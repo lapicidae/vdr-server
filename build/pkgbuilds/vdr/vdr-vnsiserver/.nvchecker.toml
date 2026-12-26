@@ -1,0 +1,4 @@
+[vdr-vnsiserver]
+source = "github"
+github = "vdr-projects/vdr-plugin-vnsiserver"
+use_max_tag = true
