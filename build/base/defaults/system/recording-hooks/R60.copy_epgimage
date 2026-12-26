@@ -1,70 +1,176 @@
 #!/bin/bash
+#
+# VDR Recording Action - Copy EPG Images
+# Inspired by:
 # https://github.com/yavdr/yavdr-base/raw/master/scripts/R60copy_epgimage
+#
+# Copies EPG images (and info.epg2vdr when edited) into a recording directory.
+# Usage: R60.copy_epgimage <started|after|edited> <recording_dir> [orig_dir]
 
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
 
-# Enable recordingaction
-ENABLED="false"
+# Enable or disable the entire script ('true' / 'false').
+readonly ENABLED="${ENABLED:-false}"
+# Directory containing cached EPG images.
+readonly EPGIMAGES_PATH="${EPGIMAGES_PATH:-/var/cache/vdr/epgimages}"
+# EPG image file extension without leading dot.
+readonly EPGIMAGES_FORMAT="${EPGIMAGES_FORMAT:-jpg}"
+# Enable debug logging to syslog and stderr ('true' / 'false').
+readonly DEBUG="${DEBUG:-false}"
 
+# -----------------------------------------------------------------------------
+# Functions
+# -----------------------------------------------------------------------------
 
-# epg definitions
-EPGIMAGESPATH="/vdr/cache/epgimages"
-EPGIMAGESFORMAT="jpg"
+#######################################
+# Write a message to syslog and optionally stderr.
+# Globals:
+#   DEBUG
+# Arguments:
+#   $1 - Optional log level ('err', 'dbg', or 'info') or message text.
+#   $2 - Message text (when $1 is a log level; defaults level to 'info').
+# Outputs:
+#   Writes errors and (when DEBUG=true) info/debug messages to stderr.
+#######################################
+log() {
+	local level='info'
+	local msg="${1:-}"
+	local tag='recordingaction'
+	local name='Copy EPG-Image'
 
+	if [[ "$#" -ge 2 ]]; then
+		level="$1"
+		msg="$2"
+	fi
 
-# eventid for recording
-geteventid() {
-	for file in "${origin}/info"*; do
-		EVENTID=$(grep -E "^E " "$file" | cut -d " " -f 2)
-		[ -n "$EVENTID" ] && return 0
+	case "${level}" in
+		err)
+			logger -e -p error -t "${tag}" \
+				"<${name}> ERROR: ${msg}" 2>/dev/null || true
+			printf 'ERROR: %s\n' "${msg}" >&2
+			;;
+		dbg)
+			if [[ "${DEBUG}" == 'true' ]]; then
+				logger -e -p debug -t "${tag}" \
+					"<${name}> ${msg}" 2>/dev/null || true
+				printf '%s\n' "${msg}" >&2
+			fi
+			;;
+		*)
+			logger -e -p info -t "${tag}" \
+				"<${name}> ${msg}" 2>/dev/null || true
+			if [[ "${DEBUG}" == 'true' ]]; then
+				printf '%s\n' "${msg}" >&2
+			fi
+			;;
+	esac
+}
+
+#######################################
+# Extract the numeric VDR event ID from info* files in a recording directory.
+# Globals:
+#   None
+# Arguments:
+#   $1 - Directory containing VDR info* files.
+# Outputs:
+#   Prints the event ID to stdout if found.
+# Returns:
+#   0 if a valid numeric event ID was found, 1 otherwise.
+#######################################
+get_event_id() {
+	local origin_dir="$1"
+	local info_file tag event_id
+
+	for info_file in "${origin_dir}"/info*; do
+		if [[ ! -f "${info_file}" ]]; then
+			continue
+		fi
+		while read -r tag event_id _; do
+			if [[ "${tag}" == 'E' && "${event_id}" =~ ^[0-9]+$ ]]; then
+				printf '%s\n' "${event_id}"
+				return 0
+			fi
+		done < "${info_file}"
 	done
+
 	return 1
 }
 
-copyepgimages() {
-	# This function takes 3 arguments:
-	# $1 directory that contains the info file for the recording
-	# $2 destination for epgimages
-	# $3 directory with epgimages
-        origin="$1"
-        target="$2"
-        epgimages_dir="$3"
+#######################################
+# Copy matching EPG images for a recording to the target directory.
+# Globals:
+#   EPGIMAGES_FORMAT
+# Arguments:
+#   $1 - Source recording directory containing info* files.
+#   $2 - Target recording directory.
+#   $3 - Directory containing EPG images.
+# Returns:
+#   0 on success or if no event ID was found, 1 on invalid arguments.
+#######################################
+copy_epg_images() {
+	local origin_dir="$1"
+	local target_dir="$2"
+	local epgimages_dir="$3"
+	local dir
 
-        for i in "$origin" "$target" "$epgimages_dir"; do
-		[ -z "$i" ] && logger -t recordingaction "<Copy EPG-Image> got an invalid argument" && exit 0
+	for dir in "${origin_dir}" "${target_dir}" "${epgimages_dir}"; do
+		if [[ -z "${dir}" || ! -d "${dir}" ]]; then
+			log err 'Invalid directory argument'
+			return 1
+		fi
 	done
 
-	geteventid "$origin" || return 0
-	find "$epgimages_dir" -name "${EVENTID}_*.${EPGIMAGESFORMAT}" -exec cp {} "${target}/" \;
+	local event_id
+	event_id="$(get_event_id "${origin_dir}")" || return 0
+
+	local img dest
+	for img in \
+			"${epgimages_dir}/${event_id}.${EPGIMAGES_FORMAT}" \
+			"${epgimages_dir}/${event_id}"_*."${EPGIMAGES_FORMAT}"; do
+		if [[ ! -f "${img}" ]]; then
+			continue
+		fi
+		dest="${target_dir}/${img##*/}"
+		if [[ "${img}" -ef "${dest}" ]]; then
+			continue
+		fi
+		if [[ -f "${dest}" ]] && cmp -s -- "${img}" "${dest}"; then
+			continue
+		fi
+		log dbg "Copying '${img}' to '${target_dir}/'"
+		cp -f -- "${img}" "${target_dir}/"
+	done
 }
 
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
 
-if [ ${ENABLED:="true"} != "false" ]; then
-	case $1 in
-		before)
-			# do here whatever you would like to do right BEFORE
-			# the recording $2 STARTS
-			;;
-		started)
-			# do here whatever you would like to do right AFTER
-			# the recording $2 STARTED
-			copyepgimages "$2" "$2" "$EPGIMAGESPATH"
-			;;		
-		after)
-			# do here whatever you would like to do right AFTER
-			# the recording $2 ENDED
-			#copyepgimages $EPGIMAGESPATH
-			;;
-		edited)
-			# do here whatever you would like to do right AFTER
-			# the recording $3 has been EDITED (path is $2)
-			copyepgimages "$3" "$2" "$3" 
-			[ -f "${3}/info.epg2vdr" ] && cp "${3}/info.epg2vdr" "${2}/"
-			;;
-		deleted)
-			# do here whatever you would like to do right AFTER
-			# the recording $2 has been DELETED
-			;;
-	esac
-else
-	logger -t recordingaction "<Copy EPG-Image> is disabled"
+readonly ACTION="${1:-}"
+
+if [[ "${ENABLED}" != 'true' ]]; then
+	log dbg 'Copy EPG-Image is disabled'
+	exit 0
 fi
+
+case "${ACTION}" in
+	started|after)
+		copy_epg_images "${2:-}" "${2:-}" "${EPGIMAGES_PATH}"
+		;;
+	edited)
+		copy_epg_images "${3:-}" "${2:-}" "${3:-}"
+		if [[ -f "${3:-}/info.epg2vdr" && -d "${2:-}" \
+				&& ! "${3}/info.epg2vdr" -ef "${2}/info.epg2vdr" ]]; then
+			cp -f -- "${3}/info.epg2vdr" "${2}/"
+		fi
+		;;
+	*)
+		exit 0
+		;;
+esac
+
+
+# vim: ts=4 sw=4 noet:
+# kate: space-indent off; indent-width 4; mixed-indent off;

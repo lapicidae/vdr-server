@@ -1,0 +1,448 @@
+#!/bin/bash
+#
+# VDR Recording Action - Thumbnail Generation
+#
+# Generates a single 16:9 thumbnail image for a VDR recording directory.
+# Usage: R10.thumbnail <after|edited> <recording_dir>
+
+set -o pipefail
+
+# -----------------------------------------------------------------------------
+# Global Constants
+# -----------------------------------------------------------------------------
+
+# Enable or disable the entire script ('true' / 'false').
+readonly ENABLED="${ENABLED:-true}"
+# Maximum thumbnail width in pixels; lower-resolution inputs are not upscaled.
+readonly WIDTH="${WIDTH:-960}"
+# Output filename ('.jpg' or '.png' are supported).
+readonly THUMBFILE="${THUMBFILE:-thumb.jpg}"
+# Crop detection mode ('true' / 'false' / 'accurate').
+# Note: 'accurate' crop detection can be slow on long recordings.
+readonly CROP="${CROP:-accurate}"
+# Overwrite existing thumbnail ('true' / 'false' / 'edited').
+readonly OVERWRITE="${OVERWRITE:-edited}"
+# Fork into background so VDR does not wait for completion ('true' / 'false').
+readonly FORK="${FORK:-true}"
+# Enable debug logging to syslog and stderr; disables FORK ('true' / 'false').
+readonly DEBUG="${DEBUG:-false}"
+# Path to VDR setup.conf used to read MarginStart and MarginStop.
+readonly VDR_SETUP_CONF="${VDR_SETUP_CONF:-/var/lib/vdr/setup.conf}"
+
+# -----------------------------------------------------------------------------
+# Functions
+# -----------------------------------------------------------------------------
+
+#######################################
+# Write a message to syslog and optionally stderr.
+# Globals:
+#   DEBUG
+# Arguments:
+#   $1 - Optional log level ('err', 'dbg', or 'info') or message text.
+#   $2 - Message text (when $1 is a log level; defaults level to 'info').
+# Outputs:
+#   Writes errors and (when DEBUG=true) info/debug messages to stderr.
+#######################################
+log() {
+	local level='info'
+	local msg="${1:-}"
+	local tag='recordingaction'
+	local name='Thumbnail'
+
+	if [[ "$#" -ge 2 ]]; then
+		level="$1"
+		msg="$2"
+	fi
+
+	case "${level}" in
+		err)
+			logger -e -p error -t "${tag}" \
+				"<${name}> ERROR: ${msg}" 2>/dev/null || true
+			printf 'ERROR: %s\n' "${msg}" >&2
+			;;
+		dbg)
+			if [[ "${DEBUG}" == 'true' ]]; then
+				logger -e -p debug -t "${tag}" \
+					"<${name}> ${msg}" 2>/dev/null || true
+				printf '%s\n' "${msg}" >&2
+			fi
+			;;
+		*)
+			logger -e -p info -t "${tag}" \
+				"<${name}> ${msg}" 2>/dev/null || true
+			if [[ "${DEBUG}" == 'true' ]]; then
+				printf '%s\n' "${msg}" >&2
+			fi
+			;;
+	esac
+}
+
+#######################################
+# Read VDR recording start and stop margins in seconds.
+# Globals:
+#   VDR_SETUP_CONF
+# Arguments:
+#   None
+# Outputs:
+#   Prints "<margin_start_sec> <margin_stop_sec>" to stdout.
+#######################################
+get_rec_margins() {
+	local margin_start=120
+	local margin_stop=600
+	local key val
+
+	if [[ -r "${VDR_SETUP_CONF}" ]]; then
+		while IFS='=' read -r key val; do
+			key="${key#"${key%%[![:space:]]*}"}"
+			key="${key%"${key##*[![:space:]]}"}"
+			val="${val#"${val%%[![:space:]]*}"}"
+			val="${val%"${val##*[![:space:]]}"}"
+
+			case "${key,,}" in
+				marginstart)
+					if [[ "${val}" =~ ^[0-9]+$ ]]; then
+						margin_start=$(( val * 60 ))
+					fi
+					;;
+				marginstop)
+					if [[ "${val}" =~ ^[0-9]+$ ]]; then
+						margin_stop=$(( val * 60 ))
+					fi
+					;;
+			esac
+		done < "${VDR_SETUP_CONF}"
+	fi
+
+	printf '%s %s\n' "${margin_start}" "${margin_stop}"
+}
+
+#######################################
+# Probe .ts segments to determine target file, timestamp, codec, and size.
+# Globals:
+#   None
+# Arguments:
+#   $1 - Recording directory path.
+#   $2 - Hook action ('after' or 'edited').
+# Outputs:
+#   Prints target .ts path, offset (sec), codec_name, width, and height
+#   on 5 separate lines.
+# Returns:
+#   0 on success, 1 if no .ts segments exist.
+#######################################
+find_thumb_target() {
+	local indir="$1"
+	local action="${2:-after}"
+	local ts_file dur key val
+	local codec=''
+	local width=''
+	local height=''
+	local sum=0
+	local -a ts_files=()
+	local -a ts_durs=()
+
+	for ts_file in "${indir}"/?????.ts; do
+		if [[ ! -f "${ts_file}" ]]; then
+			continue
+		fi
+		dur=''
+		while IFS='=' read -r key val; do
+			case "${key}" in
+				codec_name)
+					if [[ -z "${codec}" ]]; then
+						codec="${val}"
+					fi
+					;;
+				width)
+					if [[ -z "${width}" ]]; then
+						width="${val}"
+					fi
+					;;
+				height)
+					if [[ -z "${height}" ]]; then
+						height="${val}"
+					fi
+					;;
+				duration)
+					dur="${val%%.*}"
+					;;
+			esac
+		done < <(ionice -c 3 nice -n 19 ffprobe -v panic -i "${ts_file}" \
+			-select_streams v:0 \
+			-show_entries stream=codec_name,width,height:format=duration \
+			-of default=noprint_wrappers=1)
+
+		if [[ ! "${dur}" =~ ^[0-9]+$ ]]; then
+			dur=0
+		fi
+		ts_files+=("${ts_file}")
+		ts_durs+=("${dur}")
+		sum=$(( sum + dur ))
+	done
+
+	if (( ${#ts_files[@]} == 0 )); then
+		return 1
+	fi
+
+	local margin_start=0
+	local margin_stop=0
+	if [[ "${action}" != 'edited' ]]; then
+		read -r margin_start margin_stop < <(get_rec_margins)
+	fi
+
+	local goal
+	if (( margin_start + margin_stop < sum )); then
+		sum=$(( sum - margin_start - margin_stop ))
+		goal=$(( (sum / 4) + margin_start ))
+	else
+		goal=$(( sum / 4 ))
+	fi
+
+	log dbg "Duration: ${sum} sec"
+	log dbg "Thumb at: ${goal} sec"
+
+	local target_file=''
+	local i
+	for i in "${!ts_files[@]}"; do
+		if (( ts_durs[i] > goal )); then
+			target_file="${ts_files[i]}"
+			break
+		fi
+		goal=$(( goal - ts_durs[i] ))
+	done
+
+	if [[ -z "${target_file}" ]]; then
+		target_file="${ts_files[-1]}"
+		goal=$(( ts_durs[-1] / 4 ))
+	fi
+
+	log dbg "Working with: ${target_file##*/} thumb at ${goal} sec"
+	printf '%s\n%s\n%s\n%s\n%s\n' \
+		"${target_file}" "${goal}" "${codec}" "${width}" "${height}"
+}
+
+#######################################
+# Detect black bars around the thumbnail timestamp via keyframe cropdetect.
+# Globals:
+#   CROP
+# Arguments:
+#   $1 - Path to target .ts file.
+#   $2 - Thumbnail timestamp inside the segment (seconds).
+#   $3 - Video width in pixels.
+#   $4 - Video height in pixels.
+# Outputs:
+#   Prints detected crop geometry as "w:h:x:y".
+#######################################
+detect_crop() {
+	local ts_file="$1"
+	local thumb_time="$2"
+	local width="$3"
+	local height="$4"
+	local totime=30
+	local settings='24:16:2:2'
+
+	if [[ "${CROP}" == 'accurate' ]]; then
+		totime=120
+	fi
+
+	local start_time=$(( thumb_time - (totime / 2) ))
+	if (( start_time < 0 )); then
+		start_time=0
+	fi
+
+	log 'Detecting cropping parameters...'
+	log dbg "Cropdetect Settings: ${settings}"
+	log dbg "Cropdetect Start: ${start_time} sec"
+
+	local crop_rect
+	crop_rect="$(ionice -c 3 nice -n 19 ffmpeg \
+		-skip_frame nokey -ss "${start_time}" -i "${ts_file}" \
+		-t "${totime}" -filter:v "cropdetect=${settings}" -f null - 2>&1 \
+		| awk '
+			match($0, /crop=[0-9]+:[0-9]+:[0-9]+:[0-9]+/) {
+				c = substr($0, RSTART + 5, RLENGTH - 5)
+				if (++n[c] > best_n) { best_n = n[c]; best = c }
+			}
+			END { if (best != "") print best }
+		' || true)"
+
+	if [[ -z "${crop_rect}" ]]; then
+		crop_rect="${width}:${height}:0:0"
+	fi
+
+	log dbg "Crop Size: ${crop_rect}"
+	printf '%s\n' "${crop_rect}"
+}
+
+#######################################
+# Build filter chain and atomically extract the 16:9 thumbnail using ffmpeg.
+# Globals:
+#   CROP
+#   DEBUG
+#   WIDTH
+# Arguments:
+#   $1 - Recording directory path.
+#   $2 - Destination thumbnail path.
+#   $3 - Hook action ('after' or 'edited').
+# Returns:
+#   0 on success, 1 on failure.
+#######################################
+generate_thumbnail() {
+	local indir="$1"
+	local thumb_path="$2"
+	local action="${3:-after}"
+	local -a target_info=()
+
+	mapfile -t target_info < <(find_thumb_target "${indir}" "${action}")
+	local ts_file="${target_info[0]:-}"
+	local thumb_time="${target_info[1]:-0}"
+	local codec="${target_info[2]:-}"
+	local width="${target_info[3]:-}"
+	local height="${target_info[4]:-}"
+
+	if [[ -z "${ts_file}" || ! "${width}" =~ ^[1-9][0-9]*$ \
+			|| ! "${height}" =~ ^[1-9][0-9]*$ ]]; then
+		log err "Failed to probe video stream from '${indir}'"
+		return 1
+	fi
+
+	log dbg "Input Resolution: ${width} x ${height}"
+
+	local crop_rect
+	if [[ "${CROP}" != 'false' ]]; then
+		crop_rect="$(detect_crop "${ts_file}" "${thumb_time}" \
+			"${width}" "${height}")"
+	else
+		crop_rect="${width}:${height}:0:0"
+	fi
+
+	local crop_w crop_h crop_x crop_y
+	IFS=':' read -r crop_w crop_h crop_x crop_y <<< "${crop_rect}"
+	if [[ ! "${crop_w}" =~ ^[1-9][0-9]*$ || ! "${crop_h}" =~ ^[1-9][0-9]*$ \
+			|| ! "${crop_x}" =~ ^[0-9]+$ || ! "${crop_y}" =~ ^[0-9]+$ ]]; then
+		log dbg "Invalid crop geometry '${crop_rect}', falling back to full"
+		crop_w="${width}"
+		crop_h="${height}"
+		crop_x=0
+		crop_y=0
+		crop_rect="${width}:${height}:0:0"
+	fi
+
+	local v_filter="scale='min(${WIDTH},iw)':-2"
+	if (( crop_w * 9 < crop_h * 16 )); then
+		v_filter="crop=iw:iw/(16/9), ${v_filter}"
+	elif (( crop_w * 9 > crop_h * 16 )); then
+		v_filter="crop=ih*(16/9):ih, ${v_filter}"
+	fi
+	if (( crop_x > 0 || crop_y > 0 )); then
+		v_filter="crop=${crop_rect}, ${v_filter}"
+	fi
+
+	if [[ "${codec}" == *mpeg2* ]]; then
+		v_filter="scale=iw*sar:ih, ${v_filter}"
+	fi
+
+	if [[ "${DEBUG}" == 'true' ]]; then
+		local thumb_height=$(( WIDTH * 9 / 16 ))
+		local ratio_x100=$(( crop_w * 100 / crop_h ))
+		log dbg "Codec: ${codec}"
+		log dbg "Crop Ratio: $(( ratio_x100 / 100 )).$(printf '%02d' \
+			$(( ratio_x100 % 100 )))"
+		log dbg "Video Filter: ${v_filter}"
+		log dbg "Thumb (W x H): ${WIDTH} x ${thumb_height}"
+	fi
+
+	local tmp_thumb
+	if [[ "${thumb_path}" == *.* ]]; then
+		tmp_thumb="${thumb_path%.*}.tmp.$$.${thumb_path##*.}"
+	else
+		tmp_thumb="${thumb_path}.tmp.$$"
+	fi
+
+	log 'Generation in progress...'
+	if ionice -c 3 nice -n 19 ffmpeg -v panic -noaccurate_seek \
+			-ss "${thumb_time}" -i "${ts_file}" \
+			-frames:v 1 -update 1 -fps_mode vfr -strict unofficial \
+			-filter:v "thumbnail=30, ${v_filter}" -qscale:v 2 \
+			-y "${tmp_thumb}" \
+			&& [[ -s "${tmp_thumb}" ]]; then
+		mv -f -- "${tmp_thumb}" "${thumb_path}"
+		return 0
+	fi
+
+	rm -f -- "${tmp_thumb}"
+	return 1
+}
+
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
+
+readonly ACTION="${1:-}"
+
+case "${ACTION}" in
+	after|edited)
+		;;
+	*)
+		exit 0
+		;;
+esac
+
+if [[ "${ENABLED}" != 'true' ]]; then
+	log dbg 'Generation is disabled'
+	exit 0
+fi
+
+if [[ ! "${WIDTH}" =~ ^[1-9][0-9]*$ ]]; then
+	log err "Invalid WIDTH '${WIDTH}'!"
+	exit 1
+fi
+
+if [[ -z "${2:-}" || ! -d "$2" ]]; then
+	log err "'${2:-}' does not exist!"
+	exit 1
+fi
+
+if ! REC_DIR="$(readlink -f -- "$2")" || [[ ! -d "${REC_DIR}" ]]; then
+	log err "Failed to resolve recording directory '$2'!"
+	exit 1
+fi
+readonly REC_DIR
+
+if [[ -e "${REC_DIR}/${THUMBFILE}" && "${OVERWRITE}" != 'true' ]] \
+		&& [[ "${OVERWRITE}" != 'edited' || "${ACTION}" != 'edited' ]]; then
+	exit 0
+fi
+
+if ! compgen -G "${REC_DIR}/?????.ts" > /dev/null; then
+	log err "No '.ts' files found in '${REC_DIR}'"
+	exit 1
+fi
+
+for cmd in ffmpeg ffprobe; do
+	if ! command -v "${cmd}" > /dev/null 2>&1; then
+		log err "${cmd} is required but it is not installed. Aborting!"
+		exit 1
+	fi
+done
+
+if [[ -z "${FORKED_TO_BG:-}" && "${FORK}" == 'true' \
+		&& "${DEBUG}" != 'true' ]]; then
+	if ! FULL_PATH="$(readlink -f -- "$0")"; then
+		log err "Failed to resolve script path '$0'!"
+		exit 1
+	fi
+	readonly FULL_PATH
+	FORKED_TO_BG=1 nohup bash "${FULL_PATH}" "$@" > /dev/null 2>&1 &
+	exit 0
+fi
+
+if generate_thumbnail "${REC_DIR}" "${REC_DIR}/${THUMBFILE}" "${ACTION}"; then
+	log 'Creation successful'
+else
+	log err 'Thumbnail creation failed!'
+	exit 1
+fi
+
+
+# vim: ts=4 sw=4 noet:
+# kate: space-indent off; indent-width 4; mixed-indent off;
