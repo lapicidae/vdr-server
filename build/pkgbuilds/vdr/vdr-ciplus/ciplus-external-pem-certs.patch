@@ -1,0 +1,479 @@
+diff --git a/README.md b/README.md
+index 8595e15..09bc755 100644
+--- a/README.md
++++ b/README.md
+@@ -43,11 +43,17 @@ The plugin has the following optional parameter:
+ 
+ * For debug output on stderr use the following parameter:
+ 
+-    -d  
++    -d
+ 
+-* The plugin is able to load some private parts from an extra library (Not part of this plugin).  
+-  You can place the library in the VDR lib dir or load the library from a custom place  
+-  by using the following parameter:  
++* Directory containing external CI+ PEM certificates (`root.pem`, `customer.pem`, `device.pem`,
++  where `device.pem` includes both the device certificate and its RSA private key, compatible
++  with minisatip). By default the plugin checks its VDR config directory first and then falls
++  back to `/etc/ssl/certs`:
++
++    -c [directory with PEM certificates]
++
++* Legacy fallback: load private data from an external shared library (only used if `-l` is
++  specified or no PEM certificates are found):
+ 
+     -l [lib with private data]
+ 
+diff --git a/cCiPlusPrivate.c b/cCiPlusPrivate.c
+index 1a62426..21e28ca 100644
+--- a/cCiPlusPrivate.c
++++ b/cCiPlusPrivate.c
+@@ -1,20 +1,190 @@
+ #include "cCiPlusPrivate.h"
+ #include <vdr/tools.h>
++#include <openssl/aes.h>
++#include <openssl/evp.h>
++#include <openssl/pem.h>
+ #include <dlfcn.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++namespace {
++
++uint8_t DH_p[256] = {
++    0xd6, 0x27, 0x14, 0x7a, 0x7c, 0x0c, 0x26, 0x63, 0x9d, 0x82, 0xeb, 0x1f, 0x4a, 0x18, 0xff, 0x6c,
++    0x34, 0xad, 0xea, 0xa6, 0xc0, 0x23, 0xe6, 0x65, 0xfc, 0x8e, 0x32, 0xc3, 0x33, 0xf4, 0x91, 0xa7,
++    0xcc, 0x88, 0x58, 0xd7, 0xf3, 0xb3, 0x17, 0x5e, 0xb0, 0xa8, 0xeb, 0x5c, 0xd4, 0xd8, 0x3a, 0xae,
++    0x8e, 0x75, 0xa1, 0x50, 0x5f, 0x5d, 0x67, 0xc5, 0x40, 0xf4, 0xb3, 0x68, 0x35, 0xd1, 0x3a, 0x4c,
++    0x93, 0x7f, 0xca, 0xce, 0xdd, 0x83, 0x29, 0x01, 0xc8, 0x4b, 0x76, 0x81, 0x56, 0x34, 0x83, 0x31,
++    0x92, 0x72, 0x65, 0x7b, 0xac, 0xd9, 0xda, 0xa9, 0xd1, 0xd3, 0xe5, 0x77, 0x58, 0x6f, 0x5b, 0x44,
++    0x3e, 0xaf, 0x7f, 0x6d, 0xf5, 0xcf, 0x0a, 0x80, 0x0d, 0xa5, 0x56, 0x4f, 0x4b, 0x85, 0x41, 0x0f,
++    0x13, 0x41, 0x06, 0x1f, 0xf3, 0xd9, 0x65, 0x36, 0xae, 0x47, 0x41, 0x1f, 0x1f, 0xe0, 0xde, 0x69,
++    0xe5, 0x86, 0x2a, 0xa1, 0xf2, 0x48, 0x02, 0x92, 0x68, 0xa6, 0x37, 0x9f, 0x76, 0x4f, 0x7d, 0x94,
++    0x5d, 0x10, 0xe5, 0xab, 0x5d, 0xb2, 0xf3, 0x12, 0x8c, 0x79, 0x03, 0x92, 0xa6, 0x7f, 0x8a, 0x78,
++    0xb0, 0xba, 0xc5, 0xb5, 0x31, 0xc5, 0xc8, 0x22, 0x6e, 0x29, 0x02, 0x40, 0xab, 0xe7, 0x5c, 0x23,
++    0x33, 0x7f, 0xcb, 0x86, 0xc7, 0xb4, 0xfd, 0xaa, 0x44, 0xcd, 0x9c, 0x9f, 0xba, 0xac, 0x3a, 0xcf,
++    0x7e, 0x31, 0x5f, 0xa8, 0x47, 0xce, 0xca, 0x1c, 0xb4, 0x77, 0xa0, 0xec, 0x9a, 0x46, 0xd4, 0x79,
++    0x7b, 0x64, 0xbb, 0x6c, 0x91, 0xb2, 0x38, 0x01, 0x65, 0x11, 0x45, 0x9f, 0x62, 0x08, 0x6f, 0x31,
++    0xcf, 0xc4, 0xba, 0xdc, 0xd0, 0x03, 0x91, 0xf1, 0x18, 0x1f, 0xcb, 0x4d, 0xfc, 0x73, 0x5a, 0xa2,
++    0x15, 0xb8, 0x3c, 0x8d, 0x80, 0x92, 0x1c, 0xa1, 0x03, 0xd0, 0x83, 0x2f, 0x5f, 0xe3, 0x07, 0x69
++};
++
++uint8_t DH_g[256] = {
++    0x95, 0x7d, 0xd1, 0x49, 0x68, 0xc1, 0xa5, 0xf1, 0x48, 0xe6, 0x50, 0x4f, 0xa1, 0x10, 0x72, 0xc4,
++    0xef, 0x12, 0xec, 0x2d, 0x94, 0xbe, 0xc7, 0x20, 0x2c, 0x94, 0xf9, 0x68, 0x67, 0x0e, 0x22, 0x17,
++    0xb5, 0x5c, 0x0b, 0xca, 0xac, 0x9f, 0x25, 0x9c, 0xd2, 0xa6, 0x1a, 0x20, 0x10, 0x16, 0x6a, 0x42,
++    0x27, 0x83, 0x47, 0x42, 0xa0, 0x07, 0x52, 0x09, 0x33, 0x97, 0x4e, 0x30, 0x57, 0xd8, 0xb7, 0x1e,
++    0x46, 0xa6, 0xba, 0x4e, 0x40, 0x6a, 0xe9, 0x1a, 0x5a, 0xa0, 0x74, 0x56, 0x92, 0x55, 0xc2, 0xbd,
++    0x44, 0xcd, 0xb3, 0x33, 0xf7, 0x35, 0x46, 0x25, 0xdf, 0x84, 0x19, 0xf3, 0xe2, 0x7a, 0xac, 0x4e,
++    0xee, 0x1a, 0x86, 0x3b, 0xb3, 0x87, 0xa6, 0x66, 0xc1, 0x70, 0x21, 0x41, 0xd3, 0x58, 0x36, 0xb5,
++    0x3b, 0x6e, 0xa1, 0x55, 0x60, 0x9a, 0x59, 0xd3, 0x85, 0xd8, 0xdc, 0x6a, 0xff, 0x41, 0xb6, 0xbf,
++    0x42, 0xde, 0x64, 0x00, 0xd0, 0xee, 0x3a, 0xa1, 0x8a, 0xed, 0x12, 0xf9, 0xba, 0x54, 0x5c, 0xdb,
++    0x06, 0x24, 0x49, 0xe8, 0x47, 0xcf, 0x5b, 0xe4, 0xbb, 0xc0, 0xaa, 0x8a, 0x8c, 0xbe, 0x73, 0xd9,
++    0x02, 0xea, 0xee, 0x8d, 0x87, 0x5b, 0xbf, 0x78, 0x04, 0x41, 0x9e, 0xa8, 0x5c, 0x3c, 0x49, 0xde,
++    0x88, 0x6d, 0x62, 0x21, 0x7f, 0xf0, 0x5e, 0x2d, 0x1d, 0xfc, 0x47, 0x0d, 0x1b, 0xaa, 0x4e, 0x0d,
++    0x78, 0x20, 0xfe, 0x57, 0x0f, 0xca, 0xdf, 0xeb, 0x3c, 0x84, 0xa7, 0xe1, 0x61, 0xb2, 0x95, 0x98,
++    0x07, 0x73, 0x8e, 0x51, 0xc6, 0x87, 0xe4, 0xcf, 0xf1, 0x5f, 0x86, 0x99, 0xec, 0x8d, 0x44, 0x92,
++    0x2c, 0x99, 0xf6, 0xc0, 0xf4, 0x39, 0xe8, 0x05, 0xbf, 0xc1, 0x56, 0xde, 0xfe, 0x93, 0x75, 0x06,
++    0x69, 0x87, 0x83, 0x06, 0x51, 0x80, 0xa5, 0x6e, 0xa6, 0x19, 0x7d, 0x3b, 0xef, 0xfb, 0xe0, 0x4a
++};
++
++const uint8_t SAC_IV[16] = {
++    0xf7, 0x70, 0xb0, 0x36, 0x03, 0x61, 0xf7, 0x96, 0x65, 0x74, 0x8a, 0x26, 0xea, 0x4e, 0x85, 0x41
++};
++
++const uint8_t SAC_KEY_DATA[16] = {
++    0xea, 0x74, 0xf4, 0x71, 0x99, 0xd7, 0x6f, 0x35, 0x89, 0xf0, 0xd1, 0xdf, 0x0f, 0xee, 0xe3, 0x00
++};
++
++const uint8_t KM_SKEY[16] = {
++    0x3e, 0x20, 0x15, 0x84, 0x2c, 0x37, 0xce, 0xe3, 0xd6, 0x14, 0x57, 0x3e, 0x3a, 0xab, 0x91, 0xb6
++};
++
++const char *CERT_ROOT     = "root.pem";
++const char *CERT_CUSTOMER = "customer.pem";
++const char *CERT_DEVICE   = "device.pem";
++
++cString buildCertPath(const char *dir, const char *filename) {
++    return cString::sprintf("%s/%s", dir, filename);
++}
++
++X509 *loadCertPem(const char *path) {
++    FILE *fp = fopen(path, "r");
++    if (!fp) {
++        esyslog("ciplus: Cannot open certificate '%s'", path);
++        return NULL;
++    }
++    X509 *cert = PEM_read_X509(fp, NULL, NULL, NULL);
++    fclose(fp);
++    if (!cert)
++        esyslog("ciplus: Cannot parse X509 certificate '%s'", path);
++    return cert;
++}
++
++RSA *loadRsaKeyPem(const char *path) {
++    FILE *fp = fopen(path, "r");
++    if (!fp) {
++        esyslog("ciplus: Cannot open private key '%s'", path);
++        return NULL;
++    }
++    EVP_PKEY *pkey = PEM_read_PrivateKey(fp, NULL, NULL, NULL);
++    fclose(fp);
++    if (!pkey) {
++        esyslog("ciplus: Cannot parse private key '%s'", path);
++        return NULL;
++    }
++    RSA *rsa = EVP_PKEY_get1_RSA(pkey);
++    EVP_PKEY_free(pkey);
++    if (!rsa)
++        esyslog("ciplus: Private key '%s' is not an RSA key", path);
++    return rsa;
++}
++
++void aesXorDerive(const uint8_t key16[16], const uint8_t in[32], uint8_t out[32]) {
++    AES_KEY aes;
++    AES_set_encrypt_key(key16, 128, &aes);
++    for (unsigned int i = 0; i < 32; i += 16)
++        AES_ecb_encrypt(&in[i], &out[i], &aes, AES_ENCRYPT);
++    for (unsigned int i = 0; i < 32; i++)
++        out[i] ^= in[i];
++}
++
++} // namespace
+ 
+ cCiPlusPrivate::cCiPlusPrivate() {
+ }
+ 
+ cCiPlusPrivate::~cCiPlusPrivate() {
+-    if(handle)
++    Unload();
++}
++
++void cCiPlusPrivate::Unload(void) {
++    usePemCerts = false;
++    certDirPath = NULL;
++    if (handle) {
+         dlclose(handle);
++        handle = NULL;
++    }
++    getRootCert = NULL;
++    getCustomerCert = NULL;
++    getDeviceCert = NULL;
++    getRsaPrivateKey = NULL;
++    getDHp = NULL;
++    getDHg = NULL;
++    getSacIV = NULL;
++    calcSacKeys = NULL;
++    calcKeyMaterial = NULL;
+ }
+ 
+-bool cCiPlusPrivate::LoadPrivateData(const char* privateLib) {
++bool cCiPlusPrivate::LoadCertDir(const char *certDir, bool logMissing) {
++    if (isempty(certDir))
++        return false;
++
++    cString rootPath = buildCertPath(certDir, CERT_ROOT);
++    cString customerPath = buildCertPath(certDir, CERT_CUSTOMER);
++    cString devicePath = buildCertPath(certDir, CERT_DEVICE);
++
++    if (!logMissing &&
++        access(*rootPath, F_OK) != 0 &&
++        access(*customerPath, F_OK) != 0 &&
++        access(*devicePath, F_OK) != 0)
++        return false;
++
++    X509 *root = loadCertPem(*rootPath);
++    X509 *customer = loadCertPem(*customerPath);
++    X509 *device = loadCertPem(*devicePath);
++    RSA *rsa = loadRsaKeyPem(*devicePath);
++
++    bool ok = root && customer && device && rsa;
++    if (root) X509_free(root);
++    if (customer) X509_free(customer);
++    if (device) X509_free(device);
++    if (rsa) RSA_free(rsa);
++
++    if (!ok)
++        return false;
++
++    Unload();
++    certDirPath = certDir;
++    usePemCerts = true;
++    isyslog("ciplus: Loaded CI+ certificates from '%s'", certDir);
++    return true;
++}
++
++bool cCiPlusPrivate::LoadPrivateData(const char *privateLib, bool logMissing) {
++    if (isempty(privateLib))
++        return false;
++
++    if (!logMissing && access(privateLib, F_OK) != 0)
++        return false;
++
++    Unload();
+     handle = dlopen(privateLib, RTLD_LAZY);
+-    if(!handle)
++    if (!handle) {
++        esyslog("ciplus: Cannot load private library '%s': %s", privateLib, dlerror());
+         return false;
+-    
++    }
++
+     getRootCert = (X509 *(*)(void))dlsym(handle, "getRootCert");
+     getCustomerCert = (X509 *(*)(void))dlsym(handle, "getCustomerCert");
+     getDeviceCert = (X509 *(*)(void))dlsym(handle, "getDeviceCert");
+@@ -24,8 +194,82 @@ bool cCiPlusPrivate::LoadPrivateData(const char* privateLib) {
+     getSacIV = (const uint8_t *(*)(size_t *))dlsym(handle, "getSAC_IV");
+     calcSacKeys = (void (*)(uint8_t *, uint8_t *, uint8_t *))dlsym(handle, "calcSacKeys");
+     calcKeyMaterial = (void (*)(uint8_t *, uint8_t *))dlsym(handle, "calcKeyMaterial");
+-    
+-    return getRootCert && getCustomerCert && getDeviceCert && getRsaPrivateKey &&
+-            getDHp && getDHg && getSacIV &&
+-            calcSacKeys && calcKeyMaterial;
+-}
+\ No newline at end of file
++
++    if (!(getRootCert && getCustomerCert && getDeviceCert && getRsaPrivateKey &&
++          getDHp && getDHg && getSacIV && calcSacKeys && calcKeyMaterial)) {
++        esyslog("ciplus: Missing symbols in private library '%s'", privateLib);
++        Unload();
++        return false;
++    }
++    isyslog("ciplus: Loaded CI+ private library '%s'", privateLib);
++    return true;
++}
++
++X509 *cCiPlusPrivate::GetRootCert(void) {
++    if (usePemCerts)
++        return loadCertPem(*buildCertPath(*certDirPath, CERT_ROOT));
++    return getRootCert ? (*getRootCert)() : NULL;
++}
++
++X509 *cCiPlusPrivate::GetCustomerCert(void) {
++    if (usePemCerts)
++        return loadCertPem(*buildCertPath(*certDirPath, CERT_CUSTOMER));
++    return getCustomerCert ? (*getCustomerCert)() : NULL;
++}
++
++X509 *cCiPlusPrivate::GetDeviceCert(void) {
++    if (usePemCerts)
++        return loadCertPem(*buildCertPath(*certDirPath, CERT_DEVICE));
++    return getDeviceCert ? (*getDeviceCert)() : NULL;
++}
++
++RSA *cCiPlusPrivate::GetRSAPrivateKey(void) {
++    if (usePemCerts)
++        return loadRsaKeyPem(*buildCertPath(*certDirPath, CERT_DEVICE));
++    return getRsaPrivateKey ? (*getRsaPrivateKey)() : NULL;
++}
++
++uint8_t *cCiPlusPrivate::GetDH_p(size_t *length) {
++    if (usePemCerts) {
++        if (length) *length = sizeof(DH_p);
++        return DH_p;
++    }
++    return getDHp ? (*getDHp)(length) : NULL;
++}
++
++uint8_t *cCiPlusPrivate::GetDH_g(size_t *length) {
++    if (usePemCerts) {
++        if (length) *length = sizeof(DH_g);
++        return DH_g;
++    }
++    return getDHg ? (*getDHg)(length) : NULL;
++}
++
++const uint8_t *cCiPlusPrivate::GetSacIV(size_t *length) {
++    if (usePemCerts) {
++        if (length) *length = sizeof(SAC_IV);
++        return SAC_IV;
++    }
++    return getSacIV ? (*getSacIV)(length) : NULL;
++}
++
++void cCiPlusPrivate::CalcSacKeys(uint8_t *ks_host, uint8_t *sak, uint8_t *sek) {
++    if (usePemCerts) {
++        uint8_t out[32];
++        aesXorDerive(SAC_KEY_DATA, ks_host, out);
++        memcpy(sek, out, 16);
++        memcpy(sak, &out[16], 16);
++        return;
++    }
++    if (calcSacKeys)
++        (*calcSacKeys)(ks_host, sak, sek);
++}
++
++void cCiPlusPrivate::CalcKeyMaterial(uint8_t *kp, uint8_t *km) {
++    if (usePemCerts) {
++        aesXorDerive(KM_SKEY, kp, km);
++        return;
++    }
++    if (calcKeyMaterial)
++        (*calcKeyMaterial)(kp, km);
++}
+diff --git a/cCiPlusPrivate.h b/cCiPlusPrivate.h
+index d35af79..9c87f59 100644
+--- a/cCiPlusPrivate.h
++++ b/cCiPlusPrivate.h
+@@ -1,6 +1,7 @@
+ #ifndef CCIPLUSPRIVATE_H
+ #define CCIPLUSPRIVATE_H
+ 
++#include <vdr/tools.h>
+ #include <openssl/x509.h>
+ #include <openssl/rsa.h>
+ #include <stdint.h>
+@@ -9,40 +10,44 @@ class cCiPlusPrivate {
+ public:
+     cCiPlusPrivate();
+     virtual ~cCiPlusPrivate();
+-    
+-    bool LoadPrivateData(const char *privateLib);
+-    
+-    X509 *GetRootCert(void) { return (*getRootCert)(); }
+-    X509 *GetCustomerCert(void) { return (*getCustomerCert)(); }
+-    X509 *GetDeviceCert(void) { return (*getDeviceCert)(); }
+-    
+-    RSA *GetRSAPrivateKey(void) { return (*getRsaPrivateKey)(); }
+-    
+-    uint8_t *GetDH_p(size_t *length) { return (*getDHp)(length); }
+-    uint8_t *GetDH_g(size_t *length) { return (*getDHg)(length); }
+-    
+-    const uint8_t *GetSacIV(size_t *length) { return (*getSacIV)(length); }
+-    
+-    void CalcSacKeys(uint8_t *ks_host, uint8_t *sak, uint8_t *sek) { (*calcSacKeys)(ks_host, sak, sek); }
+-    void CalcKeyMaterial(uint8_t *kp, uint8_t *km) { (*calcKeyMaterial)(kp, km); }
+-    
++
++    bool LoadCertDir(const char *certDir, bool logMissing = true);
++    bool LoadPrivateData(const char *privateLib, bool logMissing = true);
++
++    X509 *GetRootCert(void);
++    X509 *GetCustomerCert(void);
++    X509 *GetDeviceCert(void);
++
++    RSA *GetRSAPrivateKey(void);
++
++    uint8_t *GetDH_p(size_t *length);
++    uint8_t *GetDH_g(size_t *length);
++
++    const uint8_t *GetSacIV(size_t *length);
++
++    void CalcSacKeys(uint8_t *ks_host, uint8_t *sak, uint8_t *sek);
++    void CalcKeyMaterial(uint8_t *kp, uint8_t *km);
++
+ private:
++    void Unload(void);
++
++    bool usePemCerts = false;
++    cString certDirPath;
++
+     void *handle = NULL;
+     X509 *(*getRootCert)(void) = NULL;
+     X509 *(*getCustomerCert)(void) = NULL;
+     X509 *(*getDeviceCert)(void) = NULL;
+-    
++
+     RSA *(*getRsaPrivateKey)(void) = NULL;
+-    
++
+     uint8_t *(*getDHp)(size_t *) = NULL;
+     uint8_t *(*getDHg)(size_t *) = NULL;
+-    
++
+     const uint8_t *(*getSacIV)(size_t *) = NULL;
+-    
++
+     void (*calcSacKeys)(uint8_t *, uint8_t *, uint8_t *) = NULL;
+     void (*calcKeyMaterial)(uint8_t *, uint8_t *) = NULL;
+-
+ };
+ 
+ #endif /* CCIPLUSPRIVATE_H */
+-
+diff --git a/ciplus.c b/ciplus.c
+index 202e9ee..be09f82 100644
+--- a/ciplus.c
++++ b/ciplus.c
+@@ -18,6 +18,7 @@
+ 
+ #include "ciplus.h"
+ 
++#define DEFAULT_CERTDIR  "/etc/ssl/certs"
+ #define LIBCIPLUSPRIVATE PLUGINDIR "/libciplusprivate.so"
+ 
+ static const char *VERSION        = "1.0.3";
+@@ -29,6 +30,7 @@ bool DebugProtocol = false;
+ 
+ class cPluginCiplus : public cPlugin {
+ private:
++    cString certDir;
+     cString privateDataLibName;
+     cCiPlusPrivate *privateData;
+     int ciplus_version;
+@@ -40,11 +42,12 @@ public:
+   virtual const char *CommandLineHelp(void);
+   virtual bool ProcessArgs(int argc, char *argv[]);
+   virtual bool Initialize(void);
+-  
++
+   };
+ 
+ cPluginCiplus::cPluginCiplus(void)
+ {
++    certDir = NULL;
+     privateDataLibName = NULL;
+     privateData = new cCiPlusPrivate;
+     ciplus_version = 13;
+@@ -58,7 +61,9 @@ cPluginCiplus::~cPluginCiplus()
+ const char *cPluginCiplus::CommandLineHelp(void)
+ {
+     const char *help = "  -d                           Enable Debug-Output on stderr\n"
+-                       "  -l <privateDataLibName>      File name (with path) of CI+ private data library\n"
++                       "  -c <certDir>                 Directory containing root.pem, customer.pem and device.pem\n"
++                       "                               (default: plugin config dir, fallback: " DEFAULT_CERTDIR ")\n"
++                       "  -l <privateDataLibName>      Fallback: file name (with path) of CI+ private data library\n"
+                        "  -v <CI+ Version>             Enable a specific CI+ specification\n"
+                        "                               Possible Values:\n"
+                        "                                 12 = CI+ V1.2\n"
+@@ -70,9 +75,10 @@ bool cPluginCiplus::ProcessArgs(int argc, char *argv[])
+ {
+     int c;
+     opterr = 0;
+-    while ((c = getopt (argc, argv, "dl:v:")) != -1) {
++    while ((c = getopt(argc, argv, "dc:l:v:")) != -1) {
+         switch(c) {
+             case 'd': DebugProtocol = true; break;
++            case 'c': certDir = optarg; break;
+             case 'l': privateDataLibName = optarg; break;
+             case 'v': ciplus_version = atoi(optarg); break;
+         }
+@@ -84,14 +90,21 @@ bool cPluginCiplus::Initialize(void)
+ {
+     confDir = ConfigDirectory(Name());
+     cacheDir = CacheDirectory(Name());
+-    if(!(const char *)privateDataLibName) {
+-        privateDataLibName = LIBCIPLUSPRIVATE;
+-    }
+-        
+-    if(privateData->LoadPrivateData((const char *)privateDataLibName)) {
++
++    bool loaded = false;
++    if (!isempty(*certDir))
++        loaded = privateData->LoadCertDir(*certDir, true);
++    else if (!isempty(*privateDataLibName))
++        loaded = privateData->LoadPrivateData(*privateDataLibName, true);
++    else
++        loaded = privateData->LoadCertDir(confDir, false) ||
++                 privateData->LoadCertDir(DEFAULT_CERTDIR, false) ||
++                 privateData->LoadPrivateData(LIBCIPLUSPRIVATE, false);
++
++    if (loaded) {
+         CiResourceHandlers.Register(new cCiPlusResourceHandler(privateData, ciplus_version));
+     } else {
+-        esyslog("ciplus: Can't load CI+ private data. CI+ disabled!");
++        esyslog("ciplus: Can't load CI+ certificates (root.pem, customer.pem, device.pem) or private library. CI+ disabled!");
+     }
+     return true;
+ }

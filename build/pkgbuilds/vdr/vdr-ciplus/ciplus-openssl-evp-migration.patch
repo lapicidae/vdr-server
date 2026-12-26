@@ -1,0 +1,681 @@
+diff --git a/cCiContentControl.c b/cCiContentControl.c
+index e1e10b6..49c2373 100644
+--- a/cCiContentControl.c
++++ b/cCiContentControl.c
+@@ -8,7 +8,7 @@
+ #include <vdr/tools.h>
+ #include "cCiContentControl.h"
+ #include "ciplustools.h"
+-#include <openssl/aes.h>
++#include <openssl/evp.h>
+ 
+ void cCiContentControl::cc_open_cnf() {
+     const uint8_t data = 0x01;
+@@ -65,7 +65,7 @@ void cCiContentControl::cc_sac_data_cnf(int Length, const uint8_t* Data) {
+         return;
+     
+     memcpy(tmp, Data, 8);
+-    credentials.SAC_Crypt(&tmp[8], &Data[8], Length - 8, AES_DECRYPT);
++    credentials.SAC_Crypt(&tmp[8], &Data[8], Length - 8, 0);
+     Data = tmp;
+     
+     if(!credentials.SAC_Check_Auth(Data, Length)) {
+@@ -121,7 +121,7 @@ bool cCiContentControl::cc_sac_send(int tag, uint8_t* data, unsigned int pos) {
+     pos += add_padding(&data[pos], pos - 8, 16);
+     BYTE16(&data[6], pos - 8);      /* len in header */
+     pos += credentials.SAC_Gen_Auth(&data[pos], data, pos);
+-    credentials.SAC_Crypt(&data[8], &data[8], pos - 8, AES_ENCRYPT);
++    credentials.SAC_Crypt(&data[8], &data[8], pos - 8, 1);
+     SendData(tag, pos, data);
+     return true;
+ }
+@@ -136,11 +136,13 @@ cCiContentControl::cCiContentControl(uint16_t SessionId, uint32_t resourceId, cC
+     memset(key_register[REG_ODD].Cak, 0, 16);
+     memset(key_register[REG_ODD].Civ, 0, 16);
+     SetTsPostProcessor();
++    aes_ctx = EVP_CIPHER_CTX_new();
+     state = 0;
+ }
+ 
+ cCiContentControl::~cCiContentControl() {
+-    
++    if (aes_ctx)
++        EVP_CIPHER_CTX_free(aes_ctx);
+ }
+ 
+ void cCiContentControl::Process(int Length, const uint8_t* Data) {
+@@ -224,11 +226,15 @@ bool cCiContentControl::TsPostProcess(uint8_t* tsPacket) {
+     
+     int tsb_length = payload_length % 16; // Length "Terminating short block"
+     int encryptedPayload_length = payload_length - tsb_length;
+-    AES_KEY key;
+-    uint8_t iv[16];
+-    memcpy(iv, key_register[reg].Civ, 16);
+-    AES_set_decrypt_key(key_register[reg].Cak, 128, &key);
+-    AES_cbc_encrypt(&tsPacket[payload_offset], payloadBuf, encryptedPayload_length, &key, iv, AES_DECRYPT);
++    if (!aes_ctx)
++        return false;
++    int outlen = 0, finlen = 0;
++    if (EVP_DecryptInit_ex(aes_ctx, EVP_aes_128_cbc(), NULL, key_register[reg].Cak, key_register[reg].Civ) != 1)
++        return false;
++    EVP_CIPHER_CTX_set_padding(aes_ctx, 0);
++    if (EVP_DecryptUpdate(aes_ctx, payloadBuf, &outlen, &tsPacket[payload_offset], encryptedPayload_length) != 1 ||
++        EVP_DecryptFinal_ex(aes_ctx, payloadBuf + outlen, &finlen) != 1)
++        return false;
+     memcpy(&tsPacket[payload_offset], payloadBuf, encryptedPayload_length);
+     tsPacket[3] &= ~TS_SCRAMBLING_CONTROL;
+     return true;
+diff --git a/cCiContentControl.h b/cCiContentControl.h
+index 1c9e0f1..2928b04 100644
+--- a/cCiContentControl.h
++++ b/cCiContentControl.h
+@@ -2,6 +2,7 @@
+ #define CCICONTENTCONTROL_H
+ 
+ #include <vdr/ci.h>
++#include <openssl/evp.h>
+ #include "cCiPlusCredentials.h"
+ 
+ // Resource Identifiers:
+@@ -35,6 +36,7 @@ private:
+     uint8_t payloadBuf[184] = { 0 };
+     struct TsDecryptionKeyData key_register[2];
+     cCiPlusCredentials credentials;
++    EVP_CIPHER_CTX *aes_ctx;
+     
+     int state;
+     
+diff --git a/cCiPlusCredentials.c b/cCiPlusCredentials.c
+index a0806a7..247b5e7 100644
+--- a/cCiPlusCredentials.c
++++ b/cCiPlusCredentials.c
+@@ -206,15 +206,24 @@ bool cCiPlusCredentials::setCredentialElement(unsigned int datatype_id, X509* ce
+         OPENSSL_free(cert_der);
+         return ok;
+     } else if ((datatype_id == DT_HOST_ID) || (datatype_id == DT_CICAM_ID)) {
+-        const X509_NAME *subject;
+-        int nid_cn = OBJ_txt2nid("CN");
+-        char hostid[20] = {0};
++        const X509_NAME *subject = X509_get_subject_name(cert);
++        int idx = subject ? X509_NAME_get_index_by_NID(subject, NID_commonName, -1) : -1;
++        const X509_NAME_ENTRY *entry = (idx >= 0) ? X509_NAME_get_entry(subject, idx) : NULL;
++        const ASN1_STRING *asn1 = entry ? X509_NAME_ENTRY_get_data(entry) : NULL;
++        const unsigned char *cn = asn1 ? ASN1_STRING_get0_data(asn1) : NULL;
++#if OPENSSL_VERSION_NUMBER >= 0x40100000L
++        int cn_len = asn1 ? (int)ASN1_STRING_get_length(asn1) : -1;
++#else
++        int cn_len = asn1 ? ASN1_STRING_length(asn1) : -1;
++#endif
+         uint8_t bin_hostid[8];
+-        subject = X509_get_subject_name(cert);
+-        if (!subject || X509_NAME_get_text_by_NID(subject, nid_cn, hostid, sizeof(hostid)) != 16) {
++        if (!cn || cn_len != 16) {
+             dbgprotocol("cCiPlusCredentials::setCredentialElement() => Malformed hostid\n");
+             return false;
+         }
++        char hostid[17];
++        memcpy(hostid, cn, 16);
++        hostid[16] = '\0';
+         for (size_t i = 0; i < 16; i += 2) {
+             unsigned int byte = 0;
+             if (sscanf(hostid + i, "%02x", &byte) != 1) {
+@@ -358,17 +367,34 @@ bool cCiPlusCredentials::initCertCtx() {
+     return true;
+ }
+ 
+-void cCiPlusCredentials::generate_akh() {
+-    uint8_t akh[32];
+-    SHA256_CTX sha;
++struct sha256_chunk {
++    const void *data;
++    size_t len;
++};
+ 
+-    SHA256_Init(&sha);
+-    SHA256_Update(&sha, getCredentialElementPtr(DT_CICAM_ID), getCredentialElementBuffer(NULL, DT_CICAM_ID));
+-    SHA256_Update(&sha, getCredentialElementPtr(DT_HOST_ID), getCredentialElementBuffer(NULL, DT_HOST_ID));
+-    SHA256_Update(&sha, dhsk, 256);
+-    SHA256_Final(akh, &sha);
++static bool sha256_chunks(uint8_t out[32], const sha256_chunk *chunks, size_t count) {
++    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
++    if (!ctx)
++        return false;
++    unsigned int len = 0;
++    bool ok = (EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1);
++    for (size_t i = 0; ok && i < count; i++)
++        ok = (EVP_DigestUpdate(ctx, chunks[i].data, chunks[i].len) == 1);
++    if (ok)
++        ok = (EVP_DigestFinal_ex(ctx, out, &len) == 1);
++    EVP_MD_CTX_free(ctx);
++    return ok;
++}
+ 
+-    setCredentialElement(DT_AKH, akh, sizeof(akh));
++void cCiPlusCredentials::generate_akh() {
++    uint8_t akh[32];
++    const sha256_chunk chunks[] = {
++        { getCredentialElementPtr(DT_CICAM_ID), getCredentialElementBuffer(NULL, DT_CICAM_ID) },
++        { getCredentialElementPtr(DT_HOST_ID),  getCredentialElementBuffer(NULL, DT_HOST_ID)  },
++        { dhsk, 256 },
++    };
++    if (sha256_chunks(akh, chunks, 3))
++        setCredentialElement(DT_AKH, akh, sizeof(akh));
+ }
+ 
+ void cCiPlusCredentials::generate_ns_host() {
+@@ -378,14 +404,13 @@ void cCiPlusCredentials::generate_ns_host() {
+ }
+ 
+ void cCiPlusCredentials::generate_key_seed() {
+-    SHA256_CTX sha;
+-
+-    SHA256_Init(&sha);
+-    SHA256_Update(&sha, &dhsk[240], 16);
+-    SHA256_Update(&sha, getCredentialElementPtr(DT_AKH), getCredentialElementBuffer(NULL, DT_AKH));
+-    SHA256_Update(&sha, getCredentialElementPtr(DT_NS_HOST), getCredentialElementBuffer(NULL, DT_NS_HOST));
+-    SHA256_Update(&sha, getCredentialElementPtr(DT_NS_MODULE), getCredentialElementBuffer(NULL, DT_NS_MODULE));
+-    SHA256_Final(ks_host, &sha);
++    const sha256_chunk chunks[] = {
++        { &dhsk[240], 16 },
++        { getCredentialElementPtr(DT_AKH),       getCredentialElementBuffer(NULL, DT_AKH)       },
++        { getCredentialElementPtr(DT_NS_HOST),   getCredentialElementBuffer(NULL, DT_NS_HOST)   },
++        { getCredentialElementPtr(DT_NS_MODULE), getCredentialElementBuffer(NULL, DT_NS_MODULE) },
++    };
++    sha256_chunks(ks_host, chunks, 4);
+ }
+ 
+ void cCiPlusCredentials::generate_SAK_SEK() {
+@@ -393,22 +418,20 @@ void cCiPlusCredentials::generate_SAK_SEK() {
+ }
+ 
+ void cCiPlusCredentials::generate_uri_confirm() {
+-    SHA256_CTX sha;
+     uint8_t uck[32];
+     uint8_t uri_confirm[32];
+ 
+     /* calculate UCK (uri confirmation key) */
+-    SHA256_Init(&sha);
+-    SHA256_Update(&sha, sak, 16);
+-    SHA256_Final(uck, &sha);
++    if (EVP_Digest(sak, 16, uck, NULL, EVP_sha256(), NULL) != 1)
++        return;
+ 
+     /* calculate uri_confirm */
+-    SHA256_Init(&sha);
+-    SHA256_Update(&sha, getCredentialElementPtr(DT_URI_MESSAGE), getCredentialElementBuffer(NULL, DT_URI_MESSAGE));
+-    SHA256_Update(&sha, uck, 32);
+-    SHA256_Final(uri_confirm, &sha);
+-
+-    setCredentialElement(DT_URI_CONFIRM, uri_confirm, 32);
++    const sha256_chunk chunks[] = {
++        { getCredentialElementPtr(DT_URI_MESSAGE), getCredentialElementBuffer(NULL, DT_URI_MESSAGE) },
++        { uck, 32 },
++    };
++    if (sha256_chunks(uri_confirm, chunks, 2))
++        setCredentialElement(DT_URI_CONFIRM, uri_confirm, 32);
+ }
+ 
+ bool cCiPlusCredentials::checkDHchallenge() {
+@@ -461,7 +484,7 @@ bool cCiPlusCredentials::restartDHchallenge() {
+     dh_mod_exp(dhph, sizeof(dhph), dhg, dhg_len, dhp, dhp_len, dh_exp, 256);
+     setCredentialElement(DT_DHPH, dhph, sizeof(dhph));
+     
+-    dh_dhph_signature(sign_A, getCredentialElementPtr(DT_AUTH_NONCE), dhph, rsa_device_key);
++    dh_dhph_signature(sign_A, getCredentialElementPtr(DT_AUTH_NONCE), dhph, device_key);
+     setCredentialElement(DT_SIGNATURE_A, sign_A, sizeof(sign_A));
+     return true;
+ }
+@@ -580,7 +603,7 @@ cCiPlusCredentials::cCiPlusCredentials(uint32_t resourceId, const char *CamName,
+     cert_ctx.device_cert = NULL;
+     cert_ctx.store = NULL;
+     
+-    rsa_device_key = NULL;
++    device_key = NULL;
+     
+     memset(buf, 0, 1);
+     setCredentialElement(DT_STATUS_FIELD, buf, 1);
+@@ -617,17 +640,17 @@ cCiPlusCredentials::~cCiPlusCredentials() {
+         X509_free(cert_ctx.cust_cert);
+     if (cert_ctx.store)
+         X509_STORE_free(cert_ctx.store);
+-    if (rsa_device_key)
+-        RSA_free(rsa_device_key);
++    if (device_key)
++        EVP_PKEY_free(device_key);
+ }
+ 
+ void cCiPlusCredentials::initPrivateData() {
+     bool ictx = initCertCtx();
+-    rsa_device_key = ciplusPrivate->GetRSAPrivateKey();
++    device_key = ciplusPrivate->GetPrivateKey();
+     dhp = ciplusPrivate->GetDH_p(&dhp_len);
+     dhg = ciplusPrivate->GetDH_g(&dhg_len);
+     
+-    ciplusPrivateInitialized = ictx && rsa_device_key && dhp && dhg;
++    ciplusPrivateInitialized = ictx && device_key && dhp && dhg;
+ }
+ 
+ void cCiPlusCredentials::initAuthFilename(const char* CamName, int CamSlot) {
+@@ -694,16 +717,20 @@ int cCiPlusCredentials::ReqDataLoop(uint8_t *dest, const unsigned char* data, un
+ }
+ 
+ void cCiPlusCredentials::SAC_Crypt(uint8_t* dst, const uint8_t* src, unsigned int len, int encrypt) {
+-    AES_KEY key;
+     uint8_t iv[16];
+     size_t IV_len = 0;
+     const uint8_t *IV = ciplusPrivate->GetSacIV(&IV_len);
+     memcpy(iv, IV, IV_len);
+-    if (encrypt)
+-        AES_set_encrypt_key(sek, 128, &key);
+-    else
+-        AES_set_decrypt_key(sek, 128, &key);
+-    AES_cbc_encrypt(src, dst, len, &key, iv, encrypt);
++    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
++    if (!ctx)
++        return;
++    int outlen = 0, finlen = 0;
++    if (EVP_CipherInit_ex(ctx, EVP_aes_128_cbc(), NULL, sek, iv, encrypt ? 1 : 0) == 1) {
++        EVP_CIPHER_CTX_set_padding(ctx, 0);
++        if (EVP_CipherUpdate(ctx, dst, &outlen, src, (int)len) == 1)
++            EVP_CipherFinal_ex(ctx, dst + outlen, &finlen);
++    }
++    EVP_CIPHER_CTX_free(ctx);
+ }
+ 
+ bool cCiPlusCredentials::SAC_Check_Auth(const uint8_t* data, unsigned int len) {
+diff --git a/cCiPlusCredentials.h b/cCiPlusCredentials.h
+index 5ba1be2..4711efa 100644
+--- a/cCiPlusCredentials.h
++++ b/cCiPlusCredentials.h
+@@ -102,7 +102,7 @@ private:
+     struct cert_ctx cert_ctx;
+ 
+     // private key of device-cert
+-    RSA *rsa_device_key;
++    EVP_PKEY *device_key;
+     
+     // keys for Content Control Layer (See 5.3.4 Keys on the Content Control Layer, Page 26 of CI Plus Specification V1.2 (2009-04))
+     struct TsDecryptionKeyData * key_register;
+diff --git a/cCiPlusPrivate.c b/cCiPlusPrivate.c
+index 21e28ca..3c187f7 100644
+--- a/cCiPlusPrivate.c
++++ b/cCiPlusPrivate.c
+@@ -1,6 +1,5 @@
+ #include "cCiPlusPrivate.h"
+ #include <vdr/tools.h>
+-#include <openssl/aes.h>
+ #include <openssl/evp.h>
+ #include <openssl/pem.h>
+ #include <dlfcn.h>
+@@ -81,7 +80,7 @@ X509 *loadCertPem(const char *path) {
+     return cert;
+ }
+ 
+-RSA *loadRsaKeyPem(const char *path) {
++EVP_PKEY *loadRsaKeyPem(const char *path) {
+     FILE *fp = fopen(path, "r");
+     if (!fp) {
+         esyslog("ciplus: Cannot open private key '%s'", path);
+@@ -93,18 +92,24 @@ RSA *loadRsaKeyPem(const char *path) {
+         esyslog("ciplus: Cannot parse private key '%s'", path);
+         return NULL;
+     }
+-    RSA *rsa = EVP_PKEY_get1_RSA(pkey);
+-    EVP_PKEY_free(pkey);
+-    if (!rsa)
++    if (EVP_PKEY_base_id(pkey) != EVP_PKEY_RSA) {
+         esyslog("ciplus: Private key '%s' is not an RSA key", path);
+-    return rsa;
++        EVP_PKEY_free(pkey);
++        return NULL;
++    }
++    return pkey;
+ }
+ 
+ void aesXorDerive(const uint8_t key16[16], const uint8_t in[32], uint8_t out[32]) {
+-    AES_KEY aes;
+-    AES_set_encrypt_key(key16, 128, &aes);
+-    for (unsigned int i = 0; i < 32; i += 16)
+-        AES_ecb_encrypt(&in[i], &out[i], &aes, AES_ENCRYPT);
++    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
++    if (!ctx)
++        return;
++    int outlen = 0;
++    if (EVP_EncryptInit_ex(ctx, EVP_aes_128_ecb(), NULL, key16, NULL) == 1) {
++        EVP_CIPHER_CTX_set_padding(ctx, 0);
++        EVP_EncryptUpdate(ctx, out, &outlen, in, 32);
++    }
++    EVP_CIPHER_CTX_free(ctx);
+     for (unsigned int i = 0; i < 32; i++)
+         out[i] ^= in[i];
+ }
+@@ -153,13 +158,13 @@ bool cCiPlusPrivate::LoadCertDir(const char *certDir, bool logMissing) {
+     X509 *root = loadCertPem(*rootPath);
+     X509 *customer = loadCertPem(*customerPath);
+     X509 *device = loadCertPem(*devicePath);
+-    RSA *rsa = loadRsaKeyPem(*devicePath);
++    EVP_PKEY *pkey = loadRsaKeyPem(*devicePath);
+ 
+-    bool ok = root && customer && device && rsa;
++    bool ok = root && customer && device && pkey;
+     if (root) X509_free(root);
+     if (customer) X509_free(customer);
+     if (device) X509_free(device);
+-    if (rsa) RSA_free(rsa);
++    if (pkey) EVP_PKEY_free(pkey);
+ 
+     if (!ok)
+         return false;
+@@ -223,10 +228,24 @@ X509 *cCiPlusPrivate::GetDeviceCert(void) {
+     return getDeviceCert ? (*getDeviceCert)() : NULL;
+ }
+ 
+-RSA *cCiPlusPrivate::GetRSAPrivateKey(void) {
++EVP_PKEY *cCiPlusPrivate::GetPrivateKey(void) {
+     if (usePemCerts)
+         return loadRsaKeyPem(*buildCertPath(*certDirPath, CERT_DEVICE));
+-    return getRsaPrivateKey ? (*getRsaPrivateKey)() : NULL;
++    if (!getRsaPrivateKey)
++        return NULL;
++    RSA *rsa = (*getRsaPrivateKey)();
++    if (!rsa)
++        return NULL;
++    EVP_PKEY *pkey = EVP_PKEY_new();
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++    if (!pkey || EVP_PKEY_assign_RSA(pkey, rsa) != 1) {
++        if (pkey) EVP_PKEY_free(pkey);
++        RSA_free(rsa);
++        return NULL;
++    }
++#pragma GCC diagnostic pop
++    return pkey;
+ }
+ 
+ uint8_t *cCiPlusPrivate::GetDH_p(size_t *length) {
+diff --git a/cCiPlusPrivate.h b/cCiPlusPrivate.h
+index 9c87f59..df1d6cb 100644
+--- a/cCiPlusPrivate.h
++++ b/cCiPlusPrivate.h
+@@ -3,6 +3,7 @@
+ 
+ #include <vdr/tools.h>
+ #include <openssl/x509.h>
++#include <openssl/evp.h>
+ #include <openssl/rsa.h>
+ #include <stdint.h>
+ 
+@@ -18,7 +19,7 @@ public:
+     X509 *GetCustomerCert(void);
+     X509 *GetDeviceCert(void);
+ 
+-    RSA *GetRSAPrivateKey(void);
++    EVP_PKEY *GetPrivateKey(void);
+ 
+     uint8_t *GetDH_p(size_t *length);
+     uint8_t *GetDH_g(size_t *length);
+diff --git a/crypttools.c b/crypttools.c
+index 7dd9ba0..be54fd0 100644
+--- a/crypttools.c
++++ b/crypttools.c
+@@ -2,50 +2,6 @@
+ #include "ciplustools.h"
+ #include <string.h>
+ 
+-#if OPENSSL_VERSION_NUMBER < 0x10100000L
+-int DH_set0_pqg(DH *dh, BIGNUM *p, BIGNUM *q, BIGNUM *g)
+-{
+-    /* If the fields p and g in d are NULL, the corresponding input
+-     * parameters MUST be non-NULL.  q may remain NULL.
+-     */
+-    if ((dh->p == NULL && p == NULL)
+-        || (dh->g == NULL && g == NULL))
+-        return 0;
+-
+-    if (p != NULL) {
+-        BN_free(dh->p);
+-        dh->p = p;
+-    }
+-    if (q != NULL) {
+-        BN_free(dh->q);
+-        dh->q = q;
+-    }
+-    if (g != NULL) {
+-        BN_free(dh->g);
+-        dh->g = g;
+-    }
+-
+-    if (q != NULL) {
+-        dh->length = BN_num_bits(q);
+-    }
+-
+-    return 1;
+-}
+-
+-void DH_get0_key(const DH *dh, const BIGNUM **pub_key, const BIGNUM **priv_key)
+-{
+-    if (pub_key != NULL)
+-        *pub_key = dh->pub_key;
+-    if (priv_key != NULL)
+-        *priv_key = dh->priv_key;
+-}
+-
+-void DH_set_flags(DH *dh, int flags)
+-{
+-    dh->flags |= flags;
+-}
+-#endif
+-
+ int verify_cb(int ok, X509_STORE_CTX *ctx)
+ {
+     int err = X509_STORE_CTX_get_error(ctx);
+@@ -190,35 +146,34 @@ LBL_ERR:
+ 
+ int dh_gen_exp(uint8_t *dest, int dest_len, uint8_t *dh_g, int dh_g_len, uint8_t *dh_p, int dh_p_len)
+ {
+-	DH *dh;
+-        BIGNUM *p, *g;
+-        const BIGNUM *priv_key;
+-	int len;
++	BIGNUM *p, *priv_key;
++	int len, ok, ret = -1;
+ 	unsigned int gap;
+ 
+-	dh = DH_new();
++	(void)dh_g;
++	(void)dh_g_len;
+ 
+-	p = BN_bin2bn(dh_p, dh_p_len, 0);
+-	g = BN_bin2bn(dh_g, dh_g_len, 0);
+-        DH_set0_pqg(dh, p, NULL, g);
+-        DH_set_flags(dh, DH_FLAG_NO_EXP_CONSTTIME);
++	p = BN_bin2bn(dh_p, dh_p_len, NULL);
++	priv_key = BN_new();
++	if (!p || !priv_key || BN_num_bits(p) < 2)
++		goto out;
+ 
+-	DH_generate_key(dh);
+-        
+-        DH_get0_key(dh, NULL, &priv_key);
+-	len = BN_num_bytes(priv_key);
+-	if (len > dest_len) {
+-		DH_free(dh);
+-		return -1;
+-	}
++	do {
++		ok = BN_rand_range(priv_key, p);
++	} while (ok && BN_is_zero(priv_key));
++
++	if (!ok || (len = BN_num_bytes(priv_key)) > dest_len)
++		goto out;
+ 
+ 	gap = dest_len - len;
+ 	memset(dest, 0, gap);
+ 	BN_bn2bin(priv_key, &dest[gap]);
++	ret = 0;
+ 
+-	DH_free(dh);
+-
+-	return 0;
++out:
++	BN_free(priv_key);
++	BN_free(p);
++	return ret;
+ }
+ 
+ /* dest = base ^ exp % mod */
+@@ -260,7 +215,7 @@ int dh_mod_exp(uint8_t *dest, int dest_len, uint8_t *base, int base_len, uint8_t
+ 	return 0;
+ }
+ 
+-int dh_dhph_signature(uint8_t *out, uint8_t *nonce, uint8_t *dhph, RSA *r)
++int dh_dhph_signature(uint8_t *out, uint8_t *nonce, uint8_t *dhph, EVP_PKEY *pkey)
+ {
+ 	unsigned char dest[302];
+ 	uint8_t hash[20];
+@@ -288,42 +243,80 @@ int dh_dhph_signature(uint8_t *out, uint8_t *nonce, uint8_t *dhph, RSA *r)
+ 
+ 	SHA1(dest, 0x12e, hash);
+ 
+-	if (pkcs_1_pss_encode(hash, 20, 20, 0x800, dbuf, sizeof(dbuf))) {;
++	if (pkcs_1_pss_encode(hash, 20, 20, 0x800, dbuf, sizeof(dbuf))) {
++		return -1;
++	}
++
++	EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new(pkey, NULL);
++	if (!pctx)
+ 		return -1;
++
++	size_t outlen = sizeof(dbuf);
++	int ret = -1;
++	if (EVP_PKEY_sign_init(pctx) > 0 &&
++	    EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_NO_PADDING) > 0 &&
++	    EVP_PKEY_sign(pctx, out, &outlen, dbuf, sizeof(dbuf)) > 0) {
++		ret = 0;
+ 	}
++	EVP_PKEY_CTX_free(pctx);
+ 
+-	RSA_private_encrypt(sizeof(dbuf), dbuf, out, r, RSA_NO_PADDING);
++	return ret;
++}
+ 
++static int aes_ecb_encrypt_block(EVP_CIPHER_CTX *c, uint8_t block[16])
++{
++	uint8_t tmp[16];
++	int outlen = 0;
++	if (EVP_EncryptUpdate(c, tmp, &outlen, block, 16) != 1 || outlen != 16)
++		return -1;
++	memcpy(block, tmp, 16);
+ 	return 0;
+ }
+ 
+ int aes_xcbc_mac_init(struct aes_xcbc_mac_ctx *ctx, const uint8_t *key)
+ {
+-	AES_KEY aes_key;
+ 	int y, x;
+ 
+-	AES_set_encrypt_key(key, 128, &aes_key);
++	ctx->key_ctx = EVP_CIPHER_CTX_new();
++	if (!ctx->key_ctx)
++		return -1;
++
++	if (EVP_EncryptInit_ex(ctx->key_ctx, EVP_aes_128_ecb(), NULL, key, NULL) != 1)
++		goto err;
++	EVP_CIPHER_CTX_set_padding(ctx->key_ctx, 0);
+ 
+ 	for (y = 0; y < 3; y++) {
+ 		for (x = 0; x < 16; x++)
+ 			ctx->K[y][x] = y + 1;
+-		AES_ecb_encrypt(ctx->K[y], ctx->K[y], &aes_key, 1);
++		if (aes_ecb_encrypt_block(ctx->key_ctx, ctx->K[y]) != 0)
++			goto err;
+ 	}
+ 
+ 	/* setup K1 */
+-	AES_set_encrypt_key(ctx->K[0], 128, &ctx->key);
++	if (EVP_EncryptInit_ex(ctx->key_ctx, EVP_aes_128_ecb(), NULL, ctx->K[0], NULL) != 1)
++		goto err;
++	EVP_CIPHER_CTX_set_padding(ctx->key_ctx, 0);
+ 
+ 	memset(ctx->IV, 0, 16);
+ 	ctx->buflen = 0;
+ 
+ 	return 0;
++
++err:
++	EVP_CIPHER_CTX_free(ctx->key_ctx);
++	ctx->key_ctx = NULL;
++	return -1;
+ }
+ 
+ int aes_xcbc_mac_process(struct aes_xcbc_mac_ctx *ctx, const uint8_t *in, unsigned int len)
+ {
++	if (!ctx->key_ctx)
++		return -1;
++
+ 	while (len) {
+ 		if (ctx->buflen == 16) {
+-			AES_ecb_encrypt(ctx->IV, ctx->IV, &ctx->key, 1);
++			if (aes_ecb_encrypt_block(ctx->key_ctx, ctx->IV) != 0)
++				return -1;
+ 			ctx->buflen = 0;
+ 		}
+ 		ctx->IV[ctx->buflen++] ^= *in++;
+@@ -336,6 +329,10 @@ int aes_xcbc_mac_process(struct aes_xcbc_mac_ctx *ctx, const uint8_t *in, unsign
+ int aes_xcbc_mac_done(struct aes_xcbc_mac_ctx *ctx, uint8_t *out)
+ {
+ 	int i;
++	int ret = 0;
++
++	if (!ctx->key_ctx)
++		return -1;
+ 
+ 	if (ctx->buflen == 16) {
+ 		/* K2 */
+@@ -348,8 +345,13 @@ int aes_xcbc_mac_done(struct aes_xcbc_mac_ctx *ctx, uint8_t *out)
+ 			ctx->IV[i] ^= ctx->K[2][i];
+ 	}
+ 
+-	AES_ecb_encrypt(ctx->IV, ctx->IV, &ctx->key, 1);
+-	memcpy(out, ctx->IV, 16);
++	if (aes_ecb_encrypt_block(ctx->key_ctx, ctx->IV) != 0)
++		ret = -1;
++	else
++		memcpy(out, ctx->IV, 16);
+ 
+-	return 0;
++	EVP_CIPHER_CTX_free(ctx->key_ctx);
++	ctx->key_ctx = NULL;
++
++	return ret;
+ }
+\ No newline at end of file
+diff --git a/crypttools.h b/crypttools.h
+index 2b6a988..083c17d 100644
+--- a/crypttools.h
++++ b/crypttools.h
+@@ -4,8 +4,7 @@
+ #include <openssl/pem.h>
+ #include <openssl/x509.h>
+ #include <openssl/x509v3.h>
+-#include <openssl/aes.h>
+-#include <openssl/dh.h>
++#include <openssl/evp.h>
+ #include <openssl/rsa.h>
+ #include <openssl/sha.h>
+ #include <stdint.h>
+@@ -14,12 +13,12 @@
+ int verify_cb(int ok, X509_STORE_CTX *ctx);
+ int dh_gen_exp(uint8_t *dest, int dest_len, uint8_t *dh_g, int dh_g_len, uint8_t *dh_p, int dh_p_len);
+ int dh_mod_exp(uint8_t *dest, int dest_len, uint8_t *base, int base_len, uint8_t *mod, int mod_len, uint8_t *exp, int exp_len);
+-int dh_dhph_signature(uint8_t *out, uint8_t *nonce, uint8_t *dhph, RSA *r);
++int dh_dhph_signature(uint8_t *out, uint8_t *nonce, uint8_t *dhph, EVP_PKEY *pkey);
+ 
+ struct aes_xcbc_mac_ctx {
+ 	uint8_t K[3][16];
+ 	uint8_t IV[16];
+-	AES_KEY key;
++	EVP_CIPHER_CTX *key_ctx;
+ 	int buflen;
+ };
+ 

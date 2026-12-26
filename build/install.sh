@@ -25,9 +25,9 @@ readonly -a PAC_INST=(
 	sudo -u builduser paru --failfast --nouseask --removemake --cleanafter
 	--noconfirm --clonedir "${BUILD_DIR}" -S
 )
-readonly -a PAC_DOWN=(
-	sudo -u builduser paru --getpkgbuild --noprogressbar --clonedir "${BUILD_DIR}"
-)
+# readonly -a PAC_DOWN=(
+# 	sudo -u builduser paru --getpkgbuild --noprogressbar --clonedir "${BUILD_DIR}"
+# )
 readonly -a PAC_BUILD=(
 	sudo -u builduser makepkg --clean --install --noconfirm --noprogressbar
 	--syncdeps
@@ -218,7 +218,7 @@ load_local_pkgs() {
 #######################################
 # Copies a local PKGBUILD directory to a writable build dir and builds it.
 # Globals:
-#   BUILD_DIR, BUILT_LOCAL_PKGS
+#   BUILD_DIR, BUILT_LOCAL_PKGS, PAC_BUILD
 # Arguments:
 #   $1 - Local package directory containing PKGBUILD.
 # Returns:
@@ -248,8 +248,7 @@ build_local_pkg() {
 		if ! cd "${work_dir}"; then
 			exit 1
 		fi
-		sudo -u builduser makepkg --clean --install --noconfirm \
-			--noprogressbar --syncdeps "${extra_flags[@]}"
+		"${PAC_BUILD[@]}" "${extra_flags[@]}"
 	)
 	BUILT_LOCAL_PKGS["${dir}"]=1
 }
@@ -475,7 +474,7 @@ phase_logos() {
 #######################################
 # Builds dependency packages and optional local overrides into /out-pkgs/deps.
 # Globals:
-#   BUILD_DIR, LOCAL_PKGS, MINI_VERS, PAC_BUILD, PAC_DOWN
+#   MINI_VERS
 #######################################
 phase_build_deps_pkgs() {
 	set_pkgdest /out-pkgs/deps
@@ -484,67 +483,15 @@ phase_build_deps_pkgs() {
 	notify 'build dependencies & tools'
 	install_or_build_batch \
 		libdvbcsa \
-		naludump
-
-	if [[ -n "${LOCAL_PKGS[ttf-vdrsymbols]+x}" ]]; then
-		build_local_pkg "${LOCAL_PKGS[ttf-vdrsymbols]}"
-	else
-		if ! cd "${BUILD_DIR}"; then
-			exit 1
-		fi
-		rm -rf "${BUILD_DIR}/ttf-vdrsymbols"
-		git clone 'https://aur.archlinux.org/ttf-vdrsymbols.git' ttf-vdrsymbols
-		sed -i 's|http://andreas.vdr-developer.org|https://web.archive.org/web/http://andreas.vdr-developer.org|g' \
-			ttf-vdrsymbols/PKGBUILD
-		chown -R builduser:users ttf-vdrsymbols
-		if ! cd ttf-vdrsymbols; then
-			exit 1
-		fi
-		curl -L -A 'Mozilla/5.0' --retry 5 --retry-delay 15 --retry-all-errors \
-			-O 'https://web.archive.org/web/http://andreas.vdr-developer.org/fonts/download/vdrsymbols-ttf-20100612.tgz'
-		"${PAC_BUILD[@]}" --skipchecksums
-	fi
+		naludump \
+		ttf-vdrsymbols
 
 	if [[ "${MINI_VERS}" != 'true' ]]; then
 		install_or_build_pkg libva-headless
 		install_or_build_pkg ffmpeg-headless \
 			--assume-installed ffmpeg --assume-installed libva
-
-		if [[ -z "${LOCAL_PKGS[cxxtools]+x}" || -z "${LOCAL_PKGS[tntnet]+x}" ]]; then
-			# Update cxxtools (5.0) and tntnet (4.2) - #269
-			# https://github.com/VDR4Arch/vdr4arch/pull/269
-			if ! cd "${BUILD_DIR}"; then
-				exit 1
-			fi
-			curl -sL \
-				'https://patch-diff.githubusercontent.com/raw/VDR4Arch/vdr4arch/pull/269.patch' \
-				-o /tmp/pr269.patch
-
-			"${PAC_DOWN[@]}" cxxtools
-			"${PAC_DOWN[@]}" tntnet
-
-			if patch -p2 -N --dry-run < /tmp/pr269.patch >/dev/null 2>&1; then
-				patch -p2 -N < /tmp/pr269.patch
-			fi
-		fi
-
-		if [[ -n "${LOCAL_PKGS[cxxtools]+x}" ]]; then
-			build_local_pkg "${LOCAL_PKGS[cxxtools]}"
-		else
-			if ! cd "${BUILD_DIR}/cxxtools"; then
-				exit 1
-			fi
-			"${PAC_BUILD[@]}"
-		fi
-
-		if [[ -n "${LOCAL_PKGS[tntnet]+x}" ]]; then
-			build_local_pkg "${LOCAL_PKGS[tntnet]}"
-		else
-			if ! cd "${BUILD_DIR}/tntnet"; then
-				exit 1
-			fi
-			"${PAC_BUILD[@]}"
-		fi
+		install_or_build_pkg cxxtools
+		install_or_build_pkg tntnet
 	else
 		skip_local_pkgs libva-headless ffmpeg-headless cxxtools tntnet
 	fi
@@ -555,7 +502,7 @@ phase_build_deps_pkgs() {
 #######################################
 # Builds VDR, plugins, and optional local overrides into /out-pkgs/vdr.
 # Globals:
-#   BUILD_DIR, LOCAL_PKGS, MINI_VERS, PAC_BUILD
+#   MINI_VERS
 #######################################
 phase_build_vdr() {
 	set_pkgdest /out-pkgs/vdr
@@ -574,32 +521,9 @@ phase_build_vdr() {
 		vdr-streamdev-server \
 		vdr-vnsiserver
 
-	notify 'build VDR plugin ciplus'
-	if [[ -n "${LOCAL_PKGS[vdr-ciplus]+x}" ]]; then
-		build_local_pkg "${LOCAL_PKGS[vdr-ciplus]}"
-	else
-		if ! cd "${BUILD_DIR}"; then
-			exit 1
-		fi
-		rm -rf "${BUILD_DIR}/vdr-ciplus"
-		git clone 'https://github.com/lmaresch/vdr-ciplus.git' vdr-ciplus
-		sed -i 's/vdr-api=/vdr-api>=/g' vdr-ciplus/PKGBUILD
-		cp /tmp/patches/addlib.patch "${BUILD_DIR}/vdr-ciplus"
-		awk '1;/prepare()/{c=2}c&&!--c{
-			print "  patch -p1 < ../../addlib.patch"
-			print "  sed -i '\''s/subject = X509_get_subject_name(cert);/subject = const_cast<X509_NAME *>(X509_get_subject_name(cert));/'\'' cCiPlusCredentials.c"
-		}' vdr-ciplus/PKGBUILD > tmp
-		mv tmp vdr-ciplus/PKGBUILD
-		chown -R builduser:users vdr-ciplus
-		if ! cd vdr-ciplus; then
-			exit 1
-		fi
-		"${PAC_BUILD[@]}"
-	fi
-
 	if [[ "${MINI_VERS}" != 'true' ]]; then
 		notify 'build VDR plugin live'
-		install_or_build_pkg vdr-live --mflags --skipinteg
+		install_or_build_pkg vdr-live
 	else
 		skip_local_pkgs vdr-live
 	fi

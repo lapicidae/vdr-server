@@ -57,7 +57,7 @@ if [[ -n "${vdr4arch_head}" ]]; then
 fi
 
 ciplus_revision=""
-ciplus_head="$(git ls-remote 'https://github.com/lmaresch/vdr-ciplus.git' HEAD)"
+ciplus_head="$(git ls-remote 'https://github.com/ciminus/vdr-plugin-ciplus.git' HEAD)"
 if [[ -n "${ciplus_head}" ]]; then
 	IFS=$'\t' read -r ciplus_revision _ <<< "${ciplus_head}"
 fi

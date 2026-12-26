@@ -1,0 +1,192 @@
+diff --git a/cCiPlusCredentials.c b/cCiPlusCredentials.c
+index d2a2495..a0806a7 100644
+--- a/cCiPlusCredentials.c
++++ b/cCiPlusCredentials.c
+@@ -194,7 +194,7 @@ bool cCiPlusCredentials::setCredentialElement(unsigned int datatype_id, const ui
+     return true;
+ }
+ 
+-bool cCiPlusCredentials::setCredentialElement(unsigned int datatype_id, X509* cert) {   
++bool cCiPlusCredentials::setCredentialElement(unsigned int datatype_id, X509* cert) {
+     if((datatype_id == DT_HOST_BRANDCERT) || (datatype_id == DT_HOST_DEVCERT)) {
+         unsigned char *cert_der = NULL;
+         int cert_len = i2d_X509(cert, &cert_der);
+@@ -202,20 +202,26 @@ bool cCiPlusCredentials::setCredentialElement(unsigned int datatype_id, X509* ce
+             dbgprotocol("cCiPlusCredentials::setCredentialElement() => Cannot get data (datatype id = %u) in DER format\n", datatype_id);
+             return false;
+         }
+-        return setCredentialElement(datatype_id, cert_der, (uint32_t)cert_len);
++        bool ok = setCredentialElement(datatype_id, cert_der, (uint32_t)cert_len);
++        OPENSSL_free(cert_der);
++        return ok;
+     } else if ((datatype_id == DT_HOST_ID) || (datatype_id == DT_CICAM_ID)) {
+-        X509_NAME *subject;
++        const X509_NAME *subject;
+         int nid_cn = OBJ_txt2nid("CN");
+-        char hostid[20];
++        char hostid[20] = {0};
+         uint8_t bin_hostid[8];
+         subject = X509_get_subject_name(cert);
+-        X509_NAME_get_text_by_NID(subject, nid_cn, hostid, sizeof(hostid));
+-        if (strlen(hostid) != 16) {
+-		dbgprotocol("cCiPlusCredentials::setCredentialElement() => Malformed hostid\n");
+-		return false;
+-	}
+-        for(size_t i=0; i<16; i+=2) {
+-            sscanf(hostid + i, "%02x", (uint32_t*) &bin_hostid[i/2]);
++        if (!subject || X509_NAME_get_text_by_NID(subject, nid_cn, hostid, sizeof(hostid)) != 16) {
++            dbgprotocol("cCiPlusCredentials::setCredentialElement() => Malformed hostid\n");
++            return false;
++        }
++        for (size_t i = 0; i < 16; i += 2) {
++            unsigned int byte = 0;
++            if (sscanf(hostid + i, "%02x", &byte) != 1) {
++                dbgprotocol("cCiPlusCredentials::setCredentialElement() => Malformed hostid\n");
++                return false;
++            }
++            bin_hostid[i / 2] = (uint8_t)byte;
+         }
+         return setCredentialElement(datatype_id, bin_hostid, sizeof(bin_hostid));
+     }
+@@ -248,6 +254,15 @@ bool cCiPlusCredentials::importCiCertificates() {
+     const unsigned char *buf2ptr = buf2;
+     unsigned int len;
+     
++    if (cert_ctx.ci_cust_cert) {
++        X509_free(cert_ctx.ci_cust_cert);
++        cert_ctx.ci_cust_cert = NULL;
++    }
++    if (cert_ctx.ci_device_cert) {
++        X509_free(cert_ctx.ci_device_cert);
++        cert_ctx.ci_device_cert = NULL;
++    }
++
+     len = getCredentialElementBuffer(buf, DT_CICAM_BRANDCERT);
+     brandCert = d2i_X509(NULL, &bufptr, len);
+     if(!brandCert) {
+@@ -306,14 +321,25 @@ bool cCiPlusCredentials::initCertCtx() {
+     if(!cert_ctx.store) {
+         cert_ctx.store = X509_STORE_new();
+         if (cert_ctx.store) {
+-            X509_STORE_add_cert(cert_ctx.store, ciplusPrivate->GetRootCert());
++            X509 *root = ciplusPrivate->GetRootCert();
+             X509 *customer = ciplusPrivate->GetCustomerCert();
+             X509 *device = ciplusPrivate->GetDeviceCert();
++            if (!root || !customer || !device) {
++                dbgprotocol("cCiPlusCredentials::initCertCtx() => Missing certificate(s)!\n");
++                if (root) X509_free(root);
++                if (customer) X509_free(customer);
++                if (device) X509_free(device);
++                return false;
++            }
++            X509_STORE_add_cert(cert_ctx.store, root);
++            X509_free(root);
+             if(validateCertificate(customer)) {
+                 X509_STORE_add_cert(cert_ctx.store, customer);
+                 cert_ctx.cust_cert = customer;
+             } else {
+                 dbgprotocol("cCiPlusCredentials::initCertCtx() => Invalid Customer Certificate!\n");
++                X509_free(customer);
++                X509_free(device);
+                 return false;
+             }
+             if(validateCertificate(device)) {
+@@ -321,8 +347,9 @@ bool cCiPlusCredentials::initCertCtx() {
+                 cert_ctx.device_cert = device;
+             } else {
+                 dbgprotocol("cCiPlusCredentials::initCertCtx() => Invalid Device Certificate!\n");
++                X509_free(device);
+                 return false;
+-            }          
++            }
+         } else {
+             dbgprotocol("cCiPlusCredentials::initCertCtx() => Can't create X509 Store!\n");
+             return false;
+@@ -510,12 +537,13 @@ int cCiPlusCredentials::handleReqData(unsigned int datatype_id) {
+ 	case DT_AKH: {
+             uint8_t akh[32], host_id[8];
+             memset(akh, 0, sizeof(akh));
++            memset(host_id, 0, sizeof(host_id));
+             if (akh_index != 5) {
+                 if (!get_authdata(host_id, dhsk, akh, akh_index++))
+                     akh_index = 5;
+                 if (!setCredentialElement(DT_AKH, akh, 32))
+                     dbgprotocol("cCiPlusCredentials::handleReqData() => Cannot set AKH in elements\n");
+-                if (!!setCredentialElement(DT_HOST_ID, host_id, 8))
++                if (!setCredentialElement(DT_HOST_ID, host_id, 8))
+                     dbgprotocol("cCiPlusCredentials::handleReqData() => Cannot set host_id in elements\n");
+             }
+         }
+@@ -566,6 +594,7 @@ cCiPlusCredentials::cCiPlusCredentials(uint32_t resourceId, const char *CamName,
+     akh_index = 0;
+     if (!get_authdata(host_id, dhsk, buf, akh_index)) {
+         memset(buf, 0, sizeof(buf));
++        memset(host_id, 0, sizeof(host_id));
+         akh_index = 5;
+     }
+     setCredentialElement(DT_AKH, buf, 32);
+@@ -578,6 +607,18 @@ cCiPlusCredentials::~cCiPlusCredentials() {
+     for(unsigned int i=1; i<=MAX_CREDENTIAL_ELEMENTS; i++) {
+         invalidateCredentialElement(i);
+     }
++    if (cert_ctx.ci_device_cert)
++        X509_free(cert_ctx.ci_device_cert);
++    if (cert_ctx.ci_cust_cert)
++        X509_free(cert_ctx.ci_cust_cert);
++    if (cert_ctx.device_cert)
++        X509_free(cert_ctx.device_cert);
++    if (cert_ctx.cust_cert)
++        X509_free(cert_ctx.cust_cert);
++    if (cert_ctx.store)
++        X509_STORE_free(cert_ctx.store);
++    if (rsa_device_key)
++        RSA_free(rsa_device_key);
+ }
+ 
+ void cCiPlusCredentials::initPrivateData() {
+diff --git a/crypttools.c b/crypttools.c
+index 03e6946..7dd9ba0 100644
+--- a/crypttools.c
++++ b/crypttools.c
+@@ -48,15 +48,17 @@ void DH_set_flags(DH *dh, int flags)
+ 
+ int verify_cb(int ok, X509_STORE_CTX *ctx)
+ {
+-    if (X509_STORE_CTX_get_error(ctx) == X509_V_ERR_CERT_NOT_YET_VALID) {
++    int err = X509_STORE_CTX_get_error(ctx);
++    if (err == X509_V_ERR_CERT_NOT_YET_VALID) {
+         time_t now = time(NULL);
+-        struct tm *t = localtime(&now);
+-        if (t->tm_year < 2015)
++        struct tm tm_buf;
++        struct tm *t = localtime_r(&now, &tm_buf);
++        if (t && (t->tm_year + 1900) < 2015)
+             return 1;
+     }
+-    if (X509_STORE_CTX_get_error(ctx) == X509_V_ERR_CERT_HAS_EXPIRED)
++    if (err == X509_V_ERR_CERT_HAS_EXPIRED)
+         return 1;
+-    return 0;
++    return ok;
+ }
+ 
+ static int pkcs_1_mgf1(const uint8_t *seed, unsigned long seedlen, uint8_t *mask, unsigned long masklen)
+@@ -206,6 +208,7 @@ int dh_gen_exp(uint8_t *dest, int dest_len, uint8_t *dh_g, int dh_g_len, uint8_t
+         DH_get0_key(dh, NULL, &priv_key);
+ 	len = BN_num_bytes(priv_key);
+ 	if (len > dest_len) {
++		DH_free(dh);
+ 		return -1;
+ 	}
+ 
+@@ -238,6 +241,10 @@ int dh_mod_exp(uint8_t *dest, int dest_len, uint8_t *base, int base_len, uint8_t
+ 
+ 	len = BN_num_bytes(bn_dest);
+ 	if (len > dest_len) {
++		BN_free(bn_dest);
++		BN_free(bn_mod);
++		BN_free(bn_exp);
++		BN_free(bn_base);
+ 		return -1;
+ 	}
+ 

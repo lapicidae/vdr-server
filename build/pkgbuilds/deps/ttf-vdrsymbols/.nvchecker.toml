@@ -1,0 +1,4 @@
+[ttf-vdrsymbols]
+source = "regex"
+url = "https://web.archive.org/web/http://andreas.vdr-developer.org/fonts/download.html"
+regex = 'vdrsymbols-ttf-([\d.]+)\.tgz'

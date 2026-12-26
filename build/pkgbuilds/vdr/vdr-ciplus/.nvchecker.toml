@@ -1,0 +1,7 @@
+[vdr-ciplus]
+source = "git"
+git = "https://github.com/ciminus/vdr-plugin-ciplus.git"
+use_commit = true
+branch = "multistream-test"
+from_pattern = '^(.{7}).*'
+to_pattern = '1.0.2.r6.g\1'

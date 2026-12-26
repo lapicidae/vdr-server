@@ -1,0 +1,61 @@
+# Based on https://github.com/lmaresch/vdr-ciplus/blob/master/PKGBUILD
+pkgname=vdr-ciplus
+pkgver=1.0.2.r6.g55709fc
+_gitver=55709fc63b6ef1a83a41e025bc1ba5fce1df3eeb
+_vdrapi=13
+pkgrel=4
+pkgdesc="This plug-in is a feasibility study of an implementation of the CI Plus standard for VDR."
+url="https://github.com/ciminus/vdr-plugin-ciplus"
+arch=('x86_64')
+license=('AGPL3')
+depends=('openssl' 'zlib' "vdr-api>=${_vdrapi}")
+makedepends=('git')
+_plugname=${pkgname//vdr-/}
+source=("vdr-plugin-${_plugname}::git+https://github.com/ciminus/vdr-plugin-ciplus#commit=$_gitver"
+        "50-$_plugname.conf"
+        "addlib.patch"
+        "ciplus-openssl3-and-bugfixes.patch"
+        "ciplus-external-pem-certs.patch"
+        "ciplus-openssl-evp-migration.patch")
+backup=("etc/vdr/conf.avail/50-$_plugname.conf")
+sha512sums=('bd4d8f1e5a790fa3f886391ff02ee14ae81ed980753ba9c8ce72989db3c286f506ef1baeaab37386443c06736b10845e63d380d3c5b6581fc34acf217fee87e8'
+            '6d5c5eaaebcd7ea87b5ebc3ab74681bfa56a23e490814f019c7b1910512a0bb69927a094d0900b808ec3ebbb7092a6d714238517cf1f336ebc3f354b2c77982e'
+            '8002039231b047e7965e281f969a1ee17e9bdd3dc0207b179981bc3f8489778c18aaab7b2691dd7f07264815fccc78e7f5fde003ff3039b8229caf4683b7aa6e'
+            'ec258f48c70e2a17fd333f6fb44c4b792c0c3c36cb71fa8239a86828a4561529f909a39fbb59a5f1128c69f30d522d43f901ed71bdbda47caf146f545db721a6'
+            '214fa432fcd77f7607b189253567f24fe28c14cad04f7677e4d689cf2188633cdc7e46b82907d42a8d3cfa936ca09179127c6e9e947dad8d05d9665c03176ee6'
+            'f2d0ae60f30bd693327499f39fdf85a33653b93eb8454bed5aeccb4e79601d0dd9540fb619cd8fdf9be8ab93132082f969968871691b93db10e802075066c1ed')
+
+pkgver() {
+  cd "${srcdir}/vdr-plugin-$_plugname"
+  _last_release=1.0.2
+  _last_release_commit=baa77d4215cb02b7cb9259b8b53816626ce55634
+
+  _count=$((`git rev-list --count HEAD` - `git rev-list --count $_last_release_commit`))
+  if [ $_count -gt 0 ]; then
+    printf "%s.r%s.g%s" $_last_release \
+      $_count \
+      `git rev-parse --short HEAD`
+  else
+    printf "%s" $_last_release
+  fi
+}
+
+prepare() {
+  cd "${srcdir}/vdr-plugin-${_plugname}"
+  patch -p1 -i "${srcdir}/addlib.patch"
+  patch -p1 -i "${srcdir}/ciplus-openssl3-and-bugfixes.patch"
+  patch -p1 -i "${srcdir}/ciplus-external-pem-certs.patch"
+  patch -p1 -i "${srcdir}/ciplus-openssl-evp-migration.patch"
+}
+
+build() {
+  cd "${srcdir}/vdr-plugin-${_plugname}"
+  make
+}
+
+package() {
+  cd "${srcdir}/vdr-plugin-${_plugname}"
+  make DESTDIR="${pkgdir}" install
+
+  install -Dm644 "$srcdir/50-$_plugname.conf" "$pkgdir/etc/vdr/conf.avail/50-$_plugname.conf"
+}

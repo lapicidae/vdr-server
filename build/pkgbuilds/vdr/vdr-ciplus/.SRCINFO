@@ -1,0 +1,26 @@
+pkgbase = vdr-ciplus
+	pkgdesc = This plug-in is a feasibility study of an implementation of the CI Plus standard for VDR.
+	pkgver = 1.0.2.r6.g55709fc
+	pkgrel = 4
+	url = https://github.com/ciminus/vdr-plugin-ciplus
+	arch = x86_64
+	license = AGPL3
+	makedepends = git
+	depends = openssl
+	depends = zlib
+	depends = vdr-api>=13
+	backup = etc/vdr/conf.avail/50-ciplus.conf
+	source = vdr-plugin-ciplus::git+https://github.com/ciminus/vdr-plugin-ciplus#commit=55709fc63b6ef1a83a41e025bc1ba5fce1df3eeb
+	source = 50-ciplus.conf
+	source = addlib.patch
+	source = ciplus-openssl3-and-bugfixes.patch
+	source = ciplus-external-pem-certs.patch
+	source = ciplus-openssl-evp-migration.patch
+	sha512sums = bd4d8f1e5a790fa3f886391ff02ee14ae81ed980753ba9c8ce72989db3c286f506ef1baeaab37386443c06736b10845e63d380d3c5b6581fc34acf217fee87e8
+	sha512sums = 6d5c5eaaebcd7ea87b5ebc3ab74681bfa56a23e490814f019c7b1910512a0bb69927a094d0900b808ec3ebbb7092a6d714238517cf1f336ebc3f354b2c77982e
+	sha512sums = 8002039231b047e7965e281f969a1ee17e9bdd3dc0207b179981bc3f8489778c18aaab7b2691dd7f07264815fccc78e7f5fde003ff3039b8229caf4683b7aa6e
+	sha512sums = ec258f48c70e2a17fd333f6fb44c4b792c0c3c36cb71fa8239a86828a4561529f909a39fbb59a5f1128c69f30d522d43f901ed71bdbda47caf146f545db721a6
+	sha512sums = 214fa432fcd77f7607b189253567f24fe28c14cad04f7677e4d689cf2188633cdc7e46b82907d42a8d3cfa936ca09179127c6e9e947dad8d05d9665c03176ee6
+	sha512sums = f2d0ae60f30bd693327499f39fdf85a33653b93eb8454bed5aeccb4e79601d0dd9540fb619cd8fdf9be8ab93132082f969968871691b93db10e802075066c1ed
+
+pkgname = vdr-ciplus

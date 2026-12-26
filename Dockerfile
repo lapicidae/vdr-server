@@ -51,7 +51,6 @@ ARG ciplusRevision \
     vdr4archRevision
 
 RUN --mount=type=bind,source=build/install.sh,target=/tmp/install.sh \
-    --mount=type=bind,source=build/tmp,target=/tmp/patches \
     --mount=type=bind,source=build/pkgbuilds/vdr,target=/tmp/pkgbuilds \
     /usr/bin/bash /tmp/install.sh build-vdr
 
