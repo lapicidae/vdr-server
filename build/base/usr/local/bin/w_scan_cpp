@@ -47,7 +47,7 @@ find_binary_from_package() {
 # Globals:
 #   PROGRAM_NAME
 # Arguments:
-#   ...: Arguments forwarded to PROGRAM_NAME.
+#   $@ - Arguments forwarded to PROGRAM_NAME.
 # Returns:
 #   Exits 1 if the binary cannot be resolved.
 #######################################

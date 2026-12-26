@@ -84,9 +84,9 @@ readonly PID_FILE="/tmp/${0##*/}.pid"
 #   SILENT
 #   LOG_VERBOSE
 # Arguments:
-#   level: Log level ('err', 'dbg', or message text when only 1 arg is passed).
-#   message: Message text (string, optional).
-#   action: Optional 'exit' to terminate with status 1.
+#   $1 - Log level ('err', 'dbg', or message text when only 1 arg is passed).
+#   $2 - Message text (optional).
+#   $3 - Optional 'exit' to terminate with status 1.
 #######################################
 log() {
 	local level="${1}"
@@ -124,8 +124,8 @@ log() {
 # Lowercases in the caller's locale before switching to LC_ALL=C for UTF-8
 # byte-wise percent encoding matching RFC 3986 unreserved characters.
 # Arguments:
-#   input: String to encode (string).
-#   out_var: Name of caller variable to receive encoded result (string).
+#   $1 - String to encode.
+#   $2 - Name of caller variable to receive encoded result.
 #######################################
 raw_url_encode() {
 	local input="${1,,}"

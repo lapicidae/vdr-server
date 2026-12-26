@@ -27,7 +27,7 @@ readonly MIN_LEAD_TIME="${MIN_LEAD_TIME:-1200}"
 # Globals:
 #   DEBUG
 # Arguments:
-#   message: Message text to log (string).
+#   $1 - Message text to log.
 #######################################
 log() {
 	local message="${1}"
@@ -93,7 +93,7 @@ check_upcoming_rec() {
 # Globals:
 #   FFPROBE
 # Arguments:
-#   rec_dir: Path to the *.rec directory (string).
+#   $1 - Path to the *.rec directory.
 # Returns:
 #   0 if H.264 HD, 1 otherwise.
 #######################################

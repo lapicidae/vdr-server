@@ -25,7 +25,7 @@ readonly EPGSEARCH_TEMPL_URL="https://raw.githubusercontent.com/vdr-projects/vdr
 #######################################
 # Checks whether a VDR plugin is currently enabled via vdrctl.
 # Arguments:
-#   plugin: The name of the plugin to check (string).
+#   $1 - Name of the plugin to check.
 # Returns:
 #   0 if the plugin is enabled, 1 otherwise.
 #######################################

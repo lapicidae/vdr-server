@@ -45,7 +45,7 @@ PARENT_PROC='unknown'
 #######################################
 # Log messages to syslog for debugging.
 # Arguments:
-#   1: Message string
+#   $1 - Message string.
 #######################################
 log_debug() {
 	if [ "${DEBUG}" -eq 1 ]; then
@@ -56,7 +56,7 @@ log_debug() {
 #######################################
 # Extract a query parameter value from QUERY_STRING.
 # Arguments:
-#   1: The parameter name to extract
+#   $1 - Parameter name to extract.
 # Outputs:
 #   The value of the parameter.
 #######################################
@@ -76,8 +76,8 @@ send_hls_headers() {
 #######################################
 # Monitor HLS activity for a specific channel.
 # Arguments:
-#   1: PID of the FFmpeg process
-#   2: Absolute path to the channel directory
+#   $1 - PID of the FFmpeg process.
+#   $2 - Absolute path to the channel directory.
 #######################################
 run_hls_watchdog() {
 	ffmpeg_pid="$1"

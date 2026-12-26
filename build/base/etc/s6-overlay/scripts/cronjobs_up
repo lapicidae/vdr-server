@@ -23,10 +23,10 @@ readonly DEFAULT_CRON_USER="vdr"
 # Globals:
 #   DEFAULT_CRON_USER
 # Arguments:
-#   command: Substring matching the cron command to update (string).
-#   schedule: New cron schedule expression (string).
-#   user: Crontab owner user (string, optional, defaults to DEFAULT_CRON_USER).
-#   group: Temporary crontab file group (string, optional, defaults to user).
+#   $1 - Substring matching the cron command to update.
+#   $2 - New cron schedule expression.
+#   $3 - Crontab owner user (optional, defaults to DEFAULT_CRON_USER).
+#   $4 - Temporary crontab file group (optional, defaults to $3).
 # Returns:
 #   0 on success or when skipped, non-zero on failure.
 #######################################

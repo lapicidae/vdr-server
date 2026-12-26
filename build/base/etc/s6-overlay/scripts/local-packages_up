@@ -29,8 +29,8 @@ declare -rA DEFAULT_PRIO=([ddci2]=10 [dvbapi]=20 [ciplus]=30)
 # Globals:
 #   BUILD_USER
 # Arguments:
-#   build_dir: Directory containing the PKGBUILD (string).
-#   build_user: User running makepkg (string, optional).
+#   $1 - Directory containing the PKGBUILD.
+#   $2 - User running makepkg (optional, defaults to BUILD_USER).
 # Returns:
 #   makepkg exit status.
 #######################################
@@ -46,7 +46,7 @@ build_package() {
 #######################################
 # Installs built package archives via paru.
 # Arguments:
-#   ...: Package file paths to install.
+#   $@ - Package file paths to install.
 # Returns:
 #   paru exit status.
 #######################################
@@ -57,7 +57,7 @@ install_packages() {
 #######################################
 # Extracts the VDR plugin name from a conf.avail filename matching vdrctl.
 # Arguments:
-#   conf_path: Path or filename of a .conf file (string).
+#   $1 - Path or filename of a .conf file.
 # Outputs:
 #   Normalized plugin name to stdout.
 #######################################
@@ -75,7 +75,7 @@ vdr_conf_name() {
 #######################################
 # Checks whether a VDR plugin is currently enabled via vdrctl.
 # Arguments:
-#   plugin: VDR plugin name (string).
+#   $1 - VDR plugin name.
 # Returns:
 #   0 if enabled, 1 otherwise.
 #######################################

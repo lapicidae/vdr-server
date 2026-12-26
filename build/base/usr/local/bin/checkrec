@@ -22,7 +22,7 @@ readonly REC_DIR="/vdr/recordings"
 # Globals:
 #   logger_enabled
 # Arguments:
-#   message: Message text to log (string).
+#   $1 - Message text to log.
 #######################################
 log() {
 	local message="${1}"

@@ -35,11 +35,11 @@ cleanup() {
 #######################################
 # Sets ownership and permissions efficiently while preserving execute bits.
 # Arguments:
-#   user: The owner user string.
-#   group: The owner group string.
-#   dir_mode: Octal mode for directories.
-#   file_mode: Octal mode for files.
-#   target_path: The filesystem path to process.
+#   $1 - Owner user.
+#   $2 - Owner group.
+#   $3 - Octal mode for directories.
+#   $4 - Octal mode for files.
+#   $5 - Filesystem path to process.
 #######################################
 chmown() {
 	local user="$1"

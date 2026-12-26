@@ -150,9 +150,9 @@ declare -rA GENRE_MAP=(
 #   SILENT
 #   LOG_VERBOSE
 # Arguments:
-#   level: Log level ('err', 'dbg', or message text when only 1 arg is passed).
-#   message: Message text (string, optional).
-#   action: Optional 'exit' to terminate with status 1.
+#   $1 - Log level ('err', 'dbg', or message text when only 1 arg is passed).
+#   $2 - Message text (optional).
+#   $3 - Optional 'exit' to terminate with status 1.
 #######################################
 log() {
 	local level="${1}"
@@ -188,7 +188,7 @@ log() {
 #######################################
 # Sanitizes EPG text into XML-safe HTML entities and normalized UTF-8.
 # Arguments:
-#   input_file: Path to input epg.data file (string).
+#   $1 - Path to input epg.data file.
 # Outputs:
 #   Filtered lines to stdout.
 #######################################
@@ -278,7 +278,7 @@ text_to_html() {
 #   EPG_LANG
 #   arr_programme
 # Arguments:
-#   hex_code: Two-character hex genre identifier (string).
+#   $1 - Two-character hex genre identifier.
 #######################################
 get_genre_as_string() {
 	local hex_code="${1^^}"
@@ -297,8 +297,8 @@ get_genre_as_string() {
 #   NL
 #   arr_programme
 # Arguments:
-#   tag: XMLTV credit element name (string).
-#   ...: Credit names to emit.
+#   $1 - XMLTV credit element name.
+#   $@ - Credit names to emit (from $2 onward).
 #######################################
 append_credit_tag() {
 	local tag="${1}"
@@ -318,7 +318,7 @@ append_credit_tag() {
 #   CRDTS_ARRANGEMENT
 #   arr_programme
 # Arguments:
-#   description: Multi-line EPG description text (string).
+#   $1 - Multi-line EPG description text.
 #######################################
 filter_description() {
 	local description="${1}"

@@ -8,12 +8,12 @@ Repository guidelines, invariants, and pitfalls for `lapicidae/vdr-server`.
 - **Stay in scope:** Only read and modify files inside this repository, and restrict edits strictly to what was requested. Do not refactor, reformat, clean up, delete, or revert unrelated files, untracked files, or untouched lines unless explicitly asked.
 - **Decision making:** Prioritize consistency with the existing architecture. If a change deviates significantly or requires adjustments beyond the original scope, ask for clarification and approval first.
 - **Workflow:** For non-trivial or multi-file changes, present a short plan for review and wait for approval before modifying files.
-- **Language & commits:** Write code, comments, `README.md`, and single-line commit messages (Conventional Commits, imperative mood, <= 72 chars, no trailing period) in English.
+- **Language & commits:** Write code, comments, `README.md`, and single-line commit messages (Conventional Commits, imperative mood, <= 72 chars, no trailing period) in English; put issue-closing footers (e.g. `Closes #64`) on their own line after a blank line.
 - **Verify changes:** Always run the relevant checks from _Validation & Local Testing_ after modifying shell scripts or workflows.
 
 ## Repository Layout & Sync
 
-- **Layout:** `Dockerfile` + `build/install.sh` (image build), `build/tmp/` (build patches), `build/base/defaults/` (default configs), `build/base/etc/s6-overlay/` (s6 services and scripts), `build/base/usr/local/bin/` (runtime helper scripts), `build/base/srv/http/` (web UI), `.updatecli/` (s6-overlay updates).
+- **Layout:** `Dockerfile` + `build/install.sh` (image build), `build/tmp/` (build patches), `build/pkgbuilds/` (drop-in custom PKGBUILDs), `build/base/defaults/` (default configs), `build/base/etc/s6-overlay/` (s6 services and scripts), `build/base/usr/local/bin/` (runtime helper scripts), `build/base/srv/http/` (web UI), `.updatecli/` (s6-overlay updates).
 - **Upstream component sync:** When adding, renaming, or removing an upstream plugin or tool, keep `build/install.sh`, `Dockerfile`, `build.sh`, `.github/workflows/docker.yml`, `.github/workflows/watch-updates.yml`, and `README.md` in sync.
 
 ## Multi-Stage Image Build & Caching
@@ -23,7 +23,7 @@ Files: `Dockerfile`, `.dockerignore`, `build/install.sh`, `.github/workflows/doc
 - **Layer caching:** Keep `cache-from: type=registry` + `cache-to: type=inline` (gated `no_cache` dispatch input, never default `no-cache: true`), keep metadata-only `ARG`s (`dateTime`, `authors`, `baseDigest`, `vdrRevision`, `vdrVersion`, etc.) directly above `LABEL`, and preserve deterministic timestamps (`touch -h -d '@0'`) in `s6`, `web-assets`, and `logos` phases so unchanged runtime layers keep identical SHA256 digests across CI runs.
 - **`updatecli` compatibility:** Keep `ARG S6VER=...` on its own line in the `s6` stage (matched by `.updatecli/updatecli.d/s6-overlay.yml`), and keep `ARG UIKIT_VER=...`, `ARG HLS_VER=...`, `ARG MPEGTS_VER=...` on their own lines in `web-assets` (matched by `.updatecli/updatecli.d/web-assets.yml`).
 - **Builder vs. runtime toolchain:** Build AUR/VDR packages into `/out-pkgs/{deps,vdr}` in `builder` using `paru-bin` (fallback `paru`) without leaving `rust`, `llvm`, `llvm-libs`, `compiler-rt`, or `/var/cache/paru/.user` Cargo caches in the runtime image. Keep `base-devel`, `paru` (plus `git`, `sudo`, `builduser`), and `ffmpeg-headless` in the cached `runtime-base`/`runtime-deps` layers so runtime AUR builds (`PLUGINS`, `/etc/PKGBUILD.d`, `w_scan_cpp`, interactive `paru`) work out of the box without affecting update pull sizes.
-- **Pitfall (`--mount=type=bind` cleanup):** Never run `rm -rf /tmp/*` in `build/install.sh` when `/tmp/install.sh`, `/tmp/patches`, or `/tmp/pkgs` are bind-mounted (`Device or resource busy`); exclude them via `find /tmp -mindepth 1 -maxdepth 1 ! -name 'install.sh' ! -name 'patches' ! -name 'pkgs' -exec rm -rf {} +`.
+- **Pitfall (`--mount=type=bind` cleanup):** Never run `rm -rf /tmp/*` in `build/install.sh` when `/tmp/install.sh`, `/tmp/patches`, `/tmp/pkgbuilds`, or `/tmp/pkgs` are bind-mounted (`Device or resource busy`); exclude them via `find /tmp -mindepth 1 -maxdepth 1 ! -name 'install.sh' ! -name 'patches' ! -name 'pkgbuilds' ! -name 'pkgs' -exec rm -rf {} +`.
 - **Pitfall (`vdr-examples` split package):** Building `vdr` produces both `vdr-*.pkg.tar.zst` and `vdr-examples-*.pkg.tar.zst`; remove `vdr-examples-*` in `phase_build_vdr` before `runtime-vdr` installs `/tmp/pkgs/*.pkg.tar.zst`.
 - **Build context (`.dockerignore`):** Uses a deny-all `*` allowlist (`!build/`, `!build/**`) so `.git`, docs, workflows, and repo-root files stay out of the build context. Update `.dockerignore` if `Dockerfile` ever references files outside `build/`.
 
@@ -83,8 +83,9 @@ Reference template: `build/base/etc/s6-overlay/scripts/init-permissions_up`
 - Follow the **Google Shell Style Guide** **without `main()`**, with all comments and docblocks in English.
 - Structure scripts with 77-dash section banners (`# -----------------------------------------------------------------------------`): `Global Constants`, `Functions` (omit if none), and `Execution`.
 - Declare constants as `readonly` in `UPPER_SNAKE_CASE` at the top (`declare -rA` for readonly associative arrays).
-- Name functions in `lower_snake_case()` with `#######################################` docblocks (`Globals:`, `Arguments:`, `Outputs:`, `Returns:`), `local` variables, and proper exit codes (do not echo `'0'`/`'1'`).
+- Name functions in `lower_snake_case()` with `#######################################` docblocks (`Globals:`, `Arguments:` using `$1 - ...` / `$@ - ...`, `Outputs:`, `Returns:`), `local` variables, and proper exit codes (do not echo `'0'`/`'1'`).
 - Use `[[ ... ]]`, `"${var}"` quoting, and Bash arrays for command arguments instead of `eval` or unquoted strings.
+- Prefer explicit `if ...; then ...; fi` over `&&`/`||` control-flow chaining.
 - Indent with tabs and end files with the standard modelines:
   ```bash
   # vim: ts=4 sw=4 noet:

@@ -15,8 +15,8 @@ readonly BLACKLIST='cgi-bin css error font hls img js'
 #######################################
 # Send an HTTP error response with redirect to the matching error page.
 # Arguments:
-#   1: HTTP status code (e.g. 403, 404)
-#   2: HTTP reason phrase (e.g. Forbidden)
+#   $1 - HTTP status code (e.g. 403, 404).
+#   $2 - HTTP reason phrase (e.g. Forbidden).
 #######################################
 send_error() {
 	printf 'Status: %s %s\r\n' "$1" "$2"
@@ -28,7 +28,7 @@ send_error() {
 #######################################
 # Escape special HTML characters in text or attribute values.
 # Arguments:
-#   1: Input string
+#   $1 - Input string.
 #######################################
 html_escape() {
 	printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
@@ -37,7 +37,7 @@ html_escape() {
 #######################################
 # Render directory or file listing entries in a single awk pass.
 # Arguments:
-#   1: 'dir' or 'file'
+#   $1 - Entry type ('dir' or 'file').
 #######################################
 render_entries() {
 	awk -v mode="$1" -v blacklist=" ${BLACKLIST} " '

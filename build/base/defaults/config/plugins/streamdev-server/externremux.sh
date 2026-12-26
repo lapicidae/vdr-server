@@ -115,8 +115,8 @@ HEIGHT=''
 # Globals:
 #   DEBUG
 # Arguments:
-#   1: Log type (INFO, WARNING, ERROR, DEBUG1, DEBUG2, DEBUG3)
-#   2+: Message text
+#   $1 - Log type (INFO, WARNING, ERROR, DEBUG1, DEBUG2, DEBUG3).
+#   $@ - Message text (from $2 onward).
 # Outputs:
 #   Writes formatted log line to stderr.
 # Returns:
@@ -149,7 +149,7 @@ log() {
 # Globals:
 #   SERVER_PROTOCOL
 # Arguments:
-#   1+: Error message text
+#   $@ - Error message text.
 # Outputs:
 #   Writes HTTP error body to stdout (when HTTP) and error line to stderr.
 # Returns:
@@ -201,7 +201,7 @@ cleanup() {
 # Globals:
 #   None
 # Arguments:
-#   1: Value to test
+#   $1 - Value to test.
 # Outputs:
 #   None
 # Returns:
@@ -216,7 +216,7 @@ is_numeric() {
 # Globals:
 #   None
 # Arguments:
-#   1: Dimension in pixels or '-1'
+#   $1 - Dimension in pixels or '-1'.
 # Outputs:
 #   Writes FFmpeg expression to stdout.
 # Returns:
@@ -236,7 +236,7 @@ round_even() {
 # Globals:
 #   FFMPEG
 # Arguments:
-#   1: Encoder name
+#   $1 - Encoder name.
 # Outputs:
 #   None
 # Returns:

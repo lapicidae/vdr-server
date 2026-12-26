@@ -36,8 +36,8 @@ fi
 #######################################
 # Checks whether an exact string exists in an array.
 # Arguments:
-#   needle: Value to search for (string).
-#   ...: Array elements to search.
+#   $1 - Value to search for.
+#   $@ - Array elements to search (from $2 onward).
 # Returns:
 #   0 if found, 1 otherwise.
 #######################################
@@ -60,7 +60,7 @@ array_contains() {
 # Globals:
 #   PAC_MAN
 # Arguments:
-#   package: Package name (string).
+#   $1 - Package name.
 # Returns:
 #   0 if available, 1 otherwise.
 #######################################
@@ -79,7 +79,7 @@ is_available() {
 # Globals:
 #   PAC_MAN
 # Arguments:
-#   package: Package name (string).
+#   $1 - Package name.
 # Returns:
 #   0 if installed, 1 otherwise.
 #######################################
@@ -92,7 +92,7 @@ is_installed() {
 #######################################
 # Checks whether a VDR plugin is currently enabled via vdrctl.
 # Arguments:
-#   plugin: VDR plugin name (string).
+#   $1 - VDR plugin name.
 # Returns:
 #   0 if enabled, 1 otherwise.
 #######################################
