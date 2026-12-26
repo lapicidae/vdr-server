@@ -29,9 +29,9 @@ if [[ "${svdrp_out[*],,}" =~ alive ]]; then
 	exit 0
 else
 	printf 'Something is wrong here... >:(\n' >&2
-	printf '-------- SVDRP OUTPUT --------\n' >&2
+	printf -- '-------- SVDRP OUTPUT --------\n' >&2
 	printf '>> %s\n' "${svdrp_out[@]}" >&2
-	printf '------------- END ------------\n' >&2
+	printf -- '------------- END ------------\n' >&2
 	exit 1
 fi
 
