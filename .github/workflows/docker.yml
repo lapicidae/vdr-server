@@ -44,10 +44,27 @@ jobs:
         index,manifest:org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
         index,manifest:org.opencontainers.image.vendor=${{ github.repository_owner }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
       - name: Build Arguments
         id: get_arg
         run: |
-          vdrVersion="$(curl -s 'https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h=vdr' | grep -i '^pkgver' | cut -d = -f 2 | tr -d '\r\n')"
+          # Validate syntax of any local drop-in PKGBUILDs before starting the build.
+          for pkgbuild in build/pkgbuilds/*/*/PKGBUILD; do
+            if [[ -f "${pkgbuild}" ]]; then
+              bash -n "${pkgbuild}"
+            fi
+          done
+          vdrVersion=""
+          for candidate in build/pkgbuilds/vdr/vdr/PKGBUILD build/pkgbuilds/vdr/[0-9]*-vdr/PKGBUILD; do
+            if [[ -f "${candidate}" ]]; then
+              vdrVersion="$(awk -F= 'tolower($1) == "pkgver" { gsub(/["'\''[:space:]]/, "", $2); print $2; exit }' "${candidate}")"
+              break
+            fi
+          done
+          if [[ -z "${vdrVersion}" ]]; then
+            vdrVersion="$(curl -s 'https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h=vdr' | grep -i '^pkgver' | cut -d = -f 2 | tr -d '\r\n')"
+          fi
           # Fallback: If the first source failed, try GitHub's AUR mirror.
           if [[ -z "${vdrVersion}" ]]; then
             vdrVersion=$(curl -s 'https://raw.githubusercontent.com/archlinux/aur/vdr/PKGBUILD' | grep -i '^pkgver' | cut -d = -f 2 | tr -d '\r\n')

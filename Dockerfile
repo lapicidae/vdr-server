@@ -44,6 +44,7 @@ RUN --mount=type=bind,source=build/install.sh,target=/tmp/install.sh \
     /usr/bin/bash /tmp/install.sh logos
 
 RUN --mount=type=bind,source=build/install.sh,target=/tmp/install.sh \
+    --mount=type=bind,source=build/pkgbuilds/deps,target=/tmp/pkgbuilds \
     /usr/bin/bash /tmp/install.sh build-deps-pkgs
 
 ARG ciplusRevision \
@@ -51,6 +52,7 @@ ARG ciplusRevision \
 
 RUN --mount=type=bind,source=build/install.sh,target=/tmp/install.sh \
     --mount=type=bind,source=build/tmp,target=/tmp/patches \
+    --mount=type=bind,source=build/pkgbuilds/vdr,target=/tmp/pkgbuilds \
     /usr/bin/bash /tmp/install.sh build-vdr
 
 # --- Stage 4: minimal runtime image ---
