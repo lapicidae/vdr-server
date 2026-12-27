@@ -14,7 +14,7 @@ RUN --mount=type=bind,source=build/install.sh,target=/tmp/install.sh \
 # --- Stage 2: offline web UI vendor assets ---
 FROM archlinux:latest AS web-assets
 
-ARG UIKIT_VER=3.25.33
+ARG UIKIT_VER=3.25.34
 ARG HLS_VER=1.7.5
 ARG MPEGTS_VER=1.8.2
 
