@@ -459,13 +459,19 @@ phase_build_deps() {
 phase_logos() {
 	notify 'get png channellogos'
 	mkdir -p /out-logos
-	curl -s -L \
+	local logo_path
+	logo_path="$(curl -fsSL \
 		'https://github.com/lapicidae/svg-channellogos/releases/expanded_assets/latest' \
 		| grep -Po '(?<=href=")[^"]*(?=")' \
 		| grep -e 'light.*square.*nolinks' \
-		| sed 's/^/https:\/\/github.com/' \
-		| xargs curl -s -L -o /out-logos/channellogos.tar.xz
-	curl -s -L -o /out-logos/picon \
+		| sort -V \
+		| tail -n 1)"
+	if [[ -z "${logo_path}" ]]; then
+		printf 'ERROR: could not find channellogos asset URL\n' >&2
+		exit 1
+	fi
+	curl -fsSL -o /out-logos/channellogos.tar.xz "https://github.com${logo_path}"
+	curl -fsSL -o /out-logos/picon \
 		'https://raw.githubusercontent.com/lapicidae/svg-channellogos/master/tools/picon'
 	chmod 755 /out-logos/picon
 	touch -d '@0' /out-logos/channellogos.tar.xz /out-logos/picon

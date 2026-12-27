@@ -28,8 +28,7 @@ readonly PICON_BIN="/usr/local/bin/picon"
 if [[ ! -e "${LOGO_EXT_DONE}" && "${LOGO_COPY}" != "false" \
 	&& -f "${LOGO_TAR}" ]]; then
 	printf 'Extract new channellogos: %s\n' "${LOGO_DIR}"
-	if tar xf "${LOGO_TAR}" --owner=vdr --group=vdr --skip-old-files \
-		-C "${LOGO_DIR}"; then
+	if tar xf "${LOGO_TAR}" --owner=vdr --group=vdr -C "${LOGO_DIR}"; then
 		touch "${LOGO_EXT_DONE}"
 	fi
 fi
