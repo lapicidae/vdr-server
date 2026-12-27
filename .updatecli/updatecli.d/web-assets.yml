@@ -1,6 +1,7 @@
 # .updatecli/updatecli.d/web-assets.yml
 
 name: "Track and update offline web UI vendor assets"
+pipelineid: "web-assets"
 
 scms:
   default:
@@ -94,7 +95,5 @@ actions:
     scmid: default
     title: 'chore(web): bump offline vendor assets'
     spec:
-      merge:
-        strategy: auto
       labels:
         - "web-assets"

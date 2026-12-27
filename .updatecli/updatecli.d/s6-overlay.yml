@@ -1,6 +1,7 @@
 # .updatecli/updatecli.d/s6-overlay.yml
 
 name: "Track and update s6-overlay version"
+pipelineid: "s6-overlay"
 
 scms:
   default:
@@ -46,7 +47,5 @@ actions:
     scmid: default
     title: 'chore: Bump s6-overlay version to {{ source "s6-overlay" }}'
     spec:
-      merge:
-        strategy: auto
       labels:
         - "s6-overlay"
