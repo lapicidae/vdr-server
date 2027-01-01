@@ -3,11 +3,13 @@ on:
   push:
     branches:
       - master
-    paths-ignore:
-      - .gitignore
-      - README.md
-      - vdr-logo.svg
-      - Jenkinsfile
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - build/**
+      - .github/workflows/docker.yml
+      - '!build/pkgbuilds/README.md'
+      - '!build/base/srv/http/test.html'
   workflow_dispatch:
     inputs:
       tags:
