@@ -1,7 +1,9 @@
+Description: Add libciplusprivate helper library for CI+ private data and keys
+ Adds libciplusprivate/ (Makefile, pciplus.c, pciplus.h) and hooks it into
+ the top-level Makefile to build and install libciplusprivate.so.
 Author: ciminus <ci.minus@protonmail.com>
 Origin: https://github.com/ciminus
-
-
+---
 --- /dev/null
 +++ b/libciplusprivate/Makefile
 @@ -0,0 +1,54 @@

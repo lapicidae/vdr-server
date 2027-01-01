@@ -1,3 +1,8 @@
+Description: Support loading external CI+ PEM certificates via -c <certDir>
+ Loads root.pem, customer.pem, and device.pem from the directory passed with
+ -c (default: plugin config dir, fallback: /etc/ssl/certs), falling back to
+ libciplusprivate.so (-l or default path) when no PEM certificates are found.
+---
 diff --git a/README.md b/README.md
 index 8595e15..09bc755 100644
 --- a/README.md

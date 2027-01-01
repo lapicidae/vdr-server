@@ -1,4 +1,8 @@
-# Based on https://github.com/lmaresch/vdr-ciplus/blob/master/PKGBUILD
+# Maintainer: Andreas Hemmerle <andreas.hemmerle@gmail.com>
+# Contributor: Libor Maresch <github@maresch.family>
+
+# shellcheck disable=SC2148,SC2034,SC2154
+
 pkgname=vdr-ciplus
 pkgver=1.0.2.r6.g55709fc
 _gitver=55709fc63b6ef1a83a41e025bc1ba5fce1df3eeb
@@ -16,45 +20,48 @@ source=("vdr-plugin-${_plugname}::git+https://github.com/ciminus/vdr-plugin-cipl
         "addlib.patch"
         "ciplus-openssl3-and-bugfixes.patch"
         "ciplus-external-pem-certs.patch"
-        "ciplus-openssl-evp-migration.patch")
+        "ciplus-openssl-evp-migration.patch"
+        "ciplus-shutdown-cleanup.patch")
 backup=("etc/vdr/conf.avail/50-$_plugname.conf")
 sha512sums=('bd4d8f1e5a790fa3f886391ff02ee14ae81ed980753ba9c8ce72989db3c286f506ef1baeaab37386443c06736b10845e63d380d3c5b6581fc34acf217fee87e8'
             '6d5c5eaaebcd7ea87b5ebc3ab74681bfa56a23e490814f019c7b1910512a0bb69927a094d0900b808ec3ebbb7092a6d714238517cf1f336ebc3f354b2c77982e'
-            '8002039231b047e7965e281f969a1ee17e9bdd3dc0207b179981bc3f8489778c18aaab7b2691dd7f07264815fccc78e7f5fde003ff3039b8229caf4683b7aa6e'
-            'ec258f48c70e2a17fd333f6fb44c4b792c0c3c36cb71fa8239a86828a4561529f909a39fbb59a5f1128c69f30d522d43f901ed71bdbda47caf146f545db721a6'
-            '214fa432fcd77f7607b189253567f24fe28c14cad04f7677e4d689cf2188633cdc7e46b82907d42a8d3cfa936ca09179127c6e9e947dad8d05d9665c03176ee6'
-            'f2d0ae60f30bd693327499f39fdf85a33653b93eb8454bed5aeccb4e79601d0dd9540fb619cd8fdf9be8ab93132082f969968871691b93db10e802075066c1ed')
+            '2dd69cbf7c7e7dd755e114e8dd5cebb8ad109695058e7c4911321b57e9990bb7d0c6f0d0300c067e1ec8cbcbf3394a2ff1f2968f8917aa1c0943ff45b31ab875'
+            'ca22d47f63b98e2374389e0a7228f6d45b499a49732148dac27654cbec0fca53174f6446ac6bbf0d76a624136c50a1940ab037694141f49fd9b930253c697136'
+            '69cf50efe8cb217332dde80366853ecebfa4c8e22d3382e0aa2d77d8117ecdc12bd8a47fd7f941ebe13397c77d37922c37b78240d62e4f67b547add61ee60d40'
+            '97cf16fc97eec4306917cfc5f21ae535a98674cfd46b0c6095e42e440934f495605e1901e374e70d19294e9e9d0a88d09d1b0b20a24b4cca2e27783340209abc'
+            '7046038bef97045d81d390ce78d249fb9a4967810a524c1c03f9a7e4f08b4e017ec8df24bd3f6a24e5ccf12fee1a6087d4276256bb5ecfe0d0afc9338a7c8c46')
 
 pkgver() {
-  cd "${srcdir}/vdr-plugin-$_plugname"
+  cd "${srcdir}/vdr-plugin-$_plugname" || exit 1
   _last_release=1.0.2
   _last_release_commit=baa77d4215cb02b7cb9259b8b53816626ce55634
 
-  _count=$((`git rev-list --count HEAD` - `git rev-list --count $_last_release_commit`))
-  if [ $_count -gt 0 ]; then
-    printf "%s.r%s.g%s" $_last_release \
-      $_count \
-      `git rev-parse --short HEAD`
+  _count=$(( $(git rev-list --count HEAD) - $(git rev-list --count "${_last_release_commit}") ))
+  if [ "${_count}" -gt 0 ]; then
+    printf "%s.r%s.g%s" "${_last_release}" \
+      "${_count}" \
+      "$(git rev-parse --short HEAD)"
   else
-    printf "%s" $_last_release
+    printf "%s" "${_last_release}"
   fi
 }
 
 prepare() {
-  cd "${srcdir}/vdr-plugin-${_plugname}"
+  cd "${srcdir}/vdr-plugin-${_plugname}" || exit 1
   patch -p1 -i "${srcdir}/addlib.patch"
   patch -p1 -i "${srcdir}/ciplus-openssl3-and-bugfixes.patch"
   patch -p1 -i "${srcdir}/ciplus-external-pem-certs.patch"
   patch -p1 -i "${srcdir}/ciplus-openssl-evp-migration.patch"
+  patch -p1 -i "${srcdir}/ciplus-shutdown-cleanup.patch"
 }
 
 build() {
-  cd "${srcdir}/vdr-plugin-${_plugname}"
+  cd "${srcdir}/vdr-plugin-${_plugname}" || exit 1
   make
 }
 
 package() {
-  cd "${srcdir}/vdr-plugin-${_plugname}"
+  cd "${srcdir}/vdr-plugin-${_plugname}" || exit 1
   make DESTDIR="${pkgdir}" install
 
   install -Dm644 "$srcdir/50-$_plugname.conf" "$pkgdir/etc/vdr/conf.avail/50-$_plugname.conf"

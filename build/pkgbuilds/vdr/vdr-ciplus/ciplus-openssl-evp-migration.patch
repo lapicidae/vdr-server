@@ -1,3 +1,8 @@
+Description: Migrate deprecated OpenSSL low-level crypto APIs to EVP API
+ Replaces deprecated OpenSSL 1.x low-level calls (such as AES_*) with the
+ OpenSSL 3 EVP_* API across cCiContentControl, cCiPlusCredentials,
+ cCiPlusPrivate, and crypttools.
+---
 diff --git a/cCiContentControl.c b/cCiContentControl.c
 index e1e10b6..49c2373 100644
 --- a/cCiContentControl.c

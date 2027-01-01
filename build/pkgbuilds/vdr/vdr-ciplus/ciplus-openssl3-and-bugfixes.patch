@@ -1,3 +1,9 @@
+Description: OpenSSL 3 compatibility, memory-leak, and validation bugfixes
+ Fixes certificate/DH/BN memory leaks (OPENSSL_free, X509_free, DH_free,
+ BN_free), adds NULL checks in initCertCtx(), hardens hostid parsing in
+ cCiPlusCredentials.c, and fixes verify_cb() (localtime_r, tm_year + 1900,
+ returning ok instead of 0) in crypttools.c.
+---
 diff --git a/cCiPlusCredentials.c b/cCiPlusCredentials.c
 index d2a2495..a0806a7 100644
 --- a/cCiPlusCredentials.c

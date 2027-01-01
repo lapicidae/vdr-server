@@ -1,0 +1,178 @@
+Description: Fix shutdown SIGSEGV (use-after-dlclose) when unloaded before CI adapters
+ Tracks CAM slots that received CI+ sessions inside cCiPlusResourceHandler
+ (protected by a leaf mutex). In Stop() (and as a safety net in ~cPluginCiplus()),
+ DeactivateAndResetSlots() stops new session creation, releases the leaf lock,
+ and calls Assign(NULL) + Reset() on tracked slots so all CI+ cCiSession
+ instances and tsPostProcessor pointers are destroyed before libvdr-ciplus.so
+ is unloaded via dlclose().
+---
+diff --git a/cCiPlusResourceHandler.c b/cCiPlusResourceHandler.c
+index 559d968..6587129 100644
+--- a/cCiPlusResourceHandler.c
++++ b/cCiPlusResourceHandler.c
+@@ -5,11 +5,13 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+-cCiPlusResourceHandler::cCiPlusResourceHandler(cCiPlusPrivate *privateData, int ciplus_version)
+-: privateData(privateData), ciplus_version(ciplus_version) {
++cCiPlusResourceHandler::cCiPlusResourceHandler(cCiPlusPrivate *privateData, int ciplus_version, cCiPlusResourceHandler **ownerRef)
++: privateData(privateData), ciplus_version(ciplus_version), ownerRef(ownerRef), active(true) {
+ }
+ 
+ cCiPlusResourceHandler::~cCiPlusResourceHandler() {
++    if (ownerRef)
++        *ownerRef = NULL;
+ }
+ 
+ const uint32_t *cCiPlusResourceHandler::ResourceIds(void) const {
+@@ -39,15 +41,50 @@ const uint32_t *cCiPlusResourceHandler::ResourceIds(void) const {
+ }
+ 
+ cCiSession *cCiPlusResourceHandler::GetNewCiSession(uint32_t ResourceId, uint16_t SessionId, cCiTransportConnection* Tc) {
++    {
++        cMutexLock lock(&slotsMutex);
++        if (!active)
++            return NULL;
++    }
++
++    cCiSession *session = NULL;
+     switch (ResourceId) {
+-        case RI_APPLICATION_INFORMATION_CIPLUS: return new cCiPlusApplicationInformation(SessionId, Tc);
+-        case RI_HOST_CONTROL_V2:                return new cCiPlusHostControl(SessionId,Tc);
+-        case RI_CONTENT_CONTROL:                return new cCiContentControl(SessionId, RI_CONTENT_CONTROL, Tc, privateData);
+-        case RI_CONTENT_CONTROL_V2:             return new cCiContentControl(SessionId, RI_CONTENT_CONTROL_V2, Tc, privateData);
+-        case RI_HOST_LANGUAGE_COUNTRY:          return new cCiHostLanguageCountry(SessionId, Tc);
+-        case RI_CAM_UPGRADE:                    return new cCiCamFwUpgrade(SessionId, Tc);
+-        case RI_OPERATOR_PROFILE:               return new cCiOperatorProfile(SessionId, Tc);
+-        case RI_MULTISTREAM:                    return new cCiMultistream(SessionId, Tc);
++        case RI_APPLICATION_INFORMATION_CIPLUS: session = new cCiPlusApplicationInformation(SessionId, Tc); break;
++        case RI_HOST_CONTROL_V2:                session = new cCiPlusHostControl(SessionId, Tc); break;
++        case RI_CONTENT_CONTROL:                session = new cCiContentControl(SessionId, RI_CONTENT_CONTROL, Tc, privateData); break;
++        case RI_CONTENT_CONTROL_V2:             session = new cCiContentControl(SessionId, RI_CONTENT_CONTROL_V2, Tc, privateData); break;
++        case RI_HOST_LANGUAGE_COUNTRY:          session = new cCiHostLanguageCountry(SessionId, Tc); break;
++        case RI_CAM_UPGRADE:                    session = new cCiCamFwUpgrade(SessionId, Tc); break;
++        case RI_OPERATOR_PROFILE:               session = new cCiOperatorProfile(SessionId, Tc); break;
++        case RI_MULTISTREAM:                    session = new cCiMultistream(SessionId, Tc); break;
+         default:                                return NULL;
+     }
++
++    if (session) {
++        cMutexLock lock(&slotsMutex);
++        if (!active) {
++            delete session;
++            return NULL;
++        }
++        if (cCamSlot *slot = session->CamSlot())
++            trackedSlots.insert(slot->SlotNumber());
++    }
++    return session;
++}
++
++void cCiPlusResourceHandler::DeactivateAndResetSlots(void) {
++    std::set<int> slotsToReset;
++    {
++        cMutexLock lock(&slotsMutex);
++        active = false;
++        slotsToReset.swap(trackedSlots);
++    }
++
++    for (cCamSlot *cs = CamSlots.First(); cs; cs = CamSlots.Next(cs)) {
++        if (slotsToReset.count(cs->SlotNumber())) {
++            dsyslog("ciplus: resetting CAM slot %d before plugin unload", cs->SlotNumber());
++            cs->Assign(NULL);
++            cs->Reset();
++        }
++    }
+ }
+diff --git a/cCiPlusResourceHandler.h b/cCiPlusResourceHandler.h
+index 1cbb2e2..1ad500d 100644
+--- a/cCiPlusResourceHandler.h
++++ b/cCiPlusResourceHandler.h
+@@ -1,7 +1,9 @@
+ #ifndef CCIPLUSRESOURCEHANDLER_H
+ #define CCIPLUSRESOURCEHANDLER_H
+ 
++#include <set>
+ #include <vdr/ci.h>
++#include <vdr/thread.h>
+ #include "cCiPlusPrivate.h"
+ #include "cCiPlusApplicationInformation.h"
+ #include "cCiContentControl.h"
+@@ -15,11 +17,16 @@ class cCiPlusResourceHandler : public cCiResourceHandler {
+ private:
+     cCiPlusPrivate *privateData;
+     int ciplus_version;
++    cCiPlusResourceHandler **ownerRef;
++    cMutex slotsMutex;
++    bool active;
++    std::set<int> trackedSlots;
+ public:
+-    cCiPlusResourceHandler(cCiPlusPrivate *privateData, int ciplus_version);
++    cCiPlusResourceHandler(cCiPlusPrivate *privateData, int ciplus_version, cCiPlusResourceHandler **ownerRef = NULL);
+     virtual ~cCiPlusResourceHandler();
+     virtual const uint32_t *ResourceIds(void) const;
+     virtual cCiSession *GetNewCiSession(uint32_t ResourceId, uint16_t SessionId, cCiTransportConnection *Tc);
++    void DeactivateAndResetSlots(void);
+ };
+ 
+ #endif /* CCIPLUSSPECIFICATION_H */
+diff --git a/ciplus.c b/ciplus.c
+index be09f82..1ad84aa 100644
+--- a/ciplus.c
++++ b/ciplus.c
+@@ -33,6 +33,7 @@ private:
+     cString certDir;
+     cString privateDataLibName;
+     cCiPlusPrivate *privateData;
++    cCiPlusResourceHandler *resourceHandler;
+     int ciplus_version;
+ public:
+   cPluginCiplus(void);
+@@ -42,6 +43,7 @@ public:
+   virtual const char *CommandLineHelp(void);
+   virtual bool ProcessArgs(int argc, char *argv[]);
+   virtual bool Initialize(void);
++  virtual void Stop(void);
+ 
+   };
+ 
+@@ -50,11 +52,17 @@ cPluginCiplus::cPluginCiplus(void)
+     certDir = NULL;
+     privateDataLibName = NULL;
+     privateData = new cCiPlusPrivate;
++    resourceHandler = NULL;
+     ciplus_version = 13;
+ }
+ 
+ cPluginCiplus::~cPluginCiplus()
+ {
++    if (resourceHandler) {
++        resourceHandler->DeactivateAndResetSlots();
++        CiResourceHandlers.Del(resourceHandler);
++        resourceHandler = NULL;
++    }
+     delete privateData;
+ }
+ 
+@@ -102,12 +110,19 @@ bool cPluginCiplus::Initialize(void)
+                  privateData->LoadPrivateData(LIBCIPLUSPRIVATE, false);
+ 
+     if (loaded) {
+-        CiResourceHandlers.Register(new cCiPlusResourceHandler(privateData, ciplus_version));
++        resourceHandler = new cCiPlusResourceHandler(privateData, ciplus_version, &resourceHandler);
++        CiResourceHandlers.Register(resourceHandler);
+     } else {
+         esyslog("ciplus: Can't load CI+ certificates (root.pem, customer.pem, device.pem) or private library. CI+ disabled!");
+     }
+     return true;
+ }
+ 
++void cPluginCiplus::Stop(void)
++{
++    if (resourceHandler)
++        resourceHandler->DeactivateAndResetSlots();
++}
++
+ 
+ VDRPLUGINCREATOR(cPluginCiplus); // Don't touch this!
